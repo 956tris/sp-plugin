@@ -488,6 +488,7 @@ object SpotifyCanvasClient {
     @Volatile private var spotifyQueueWebgate: String? = null
     @Volatile private var activeConnectDeviceId: String? = null
     @Volatile private var activeConnectDeviceAtMs: Long = 0L
+    @Volatile private var activeConnectContextUri: String? = null
     private val webPlayerAutoplayQueueRefreshMutex = Mutex()
     private val artistPageMetadataCache = ConcurrentHashMap<String, CachedValue<SpotifyArtistPageMetadata>>()
     private val artistOverviewCache = ConcurrentHashMap<String, CachedValue<SpotifyArtistOverview>>()
@@ -875,6 +876,7 @@ object SpotifyCanvasClient {
         spotifyQueueWebgate = null
         activeConnectDeviceId = null
         activeConnectDeviceAtMs = 0L
+        activeConnectContextUri = null
         homePageCache.clear()
         libraryPageCache.clear()
         externalPlaylistCache.clear()
@@ -897,6 +899,7 @@ object SpotifyCanvasClient {
         spotifyQueueWebgate = null
         activeConnectDeviceId = null
         activeConnectDeviceAtMs = 0L
+        activeConnectContextUri = null
         cachedEndpoints = null
         cachedEndpointsAtMs = 0L
     }
@@ -1986,6 +1989,7 @@ object SpotifyCanvasClient {
     ): SpotifyListeningHistoryPlaybackState? = device.commandMutex.withLock {
         val deviceActiveRecently =
             activeConnectDeviceId == device.deviceId &&
+                !isSpotifyPlaylistContext(activeConnectContextUri) &&
                 System.currentTimeMillis() - activeConnectDeviceAtMs < 5_000L
         if (!deviceActiveRecently) {
             val cluster = readSpotifyConnectCluster(normalizedCookie, webToken, device.webgateUrl) ?: return@withLock null
@@ -1995,9 +1999,10 @@ object SpotifyCanvasClient {
                 activeConnectDeviceAtMs = System.currentTimeMillis()
             }
             val state = cluster.obj("player_state")
-            if (activeId != device.deviceId &&
-                isSpotifyPlaylistContext(state?.string("context_uri") ?: state?.obj("context")?.string("uri"))
-            ) return@withLock null
+            activeConnectContextUri = state?.string("context_uri") ?: state?.obj("context")?.string("uri")
+            if (activeId != device.deviceId && isSpotifyPlaylistContext(activeConnectContextUri)) {
+                return@withLock null
+            }
         }
 
         val trackId = trackUri.spotifyTrackId()
@@ -2042,6 +2047,7 @@ object SpotifyCanvasClient {
             )?.let { playbackState ->
                 activeConnectDeviceId = device.deviceId
                 activeConnectDeviceAtMs = System.currentTimeMillis()
+                activeConnectContextUri = contextUri
                 return@withLock playbackState
             }
         }
@@ -2326,6 +2332,10 @@ object SpotifyCanvasClient {
                             activeConnectDeviceId = it
                             activeConnectDeviceAtMs = System.currentTimeMillis()
                         }
+                        activeConnectContextUri =
+                            cluster.obj("player_state")?.let { state ->
+                                state.string("context_uri") ?: state.obj("context")?.string("uri")
+                            }
                         if (cacheSpotifyConnectClusterQueue(cluster)) {
                             cluster.obj("player_state")?.obj("track")?.spotifyStateMachineTrackId()?.let { trackId ->
                                 clusterUpdateListener?.invoke(trackId)

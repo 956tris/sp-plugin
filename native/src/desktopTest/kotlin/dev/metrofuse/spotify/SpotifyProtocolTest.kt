@@ -383,6 +383,27 @@ class SpotifyProtocolTest {
         val playlistTrack = track.copy(extras = mapOf("spotify.contextUri" to "spotify:playlist:fixture"))
         assertFalse(canImportSpotifyQueue(PlaybackState(playlistTrack, true, 0, listOf(playlistTrack)), null))
         assertTrue(canImportSpotifyQueue(PlaybackState(track, true, 0, listOf(track)), null))
+
+        // Reject empty queues and stale combine frames where currentIndex points to a different track.
+        assertFalse(canImportSpotifyQueue(PlaybackState(track, true, 0, emptyList()), null))
+        val staleFrame = PlaybackState(next, true, 0, listOf(track, next)).apply { currentIndex = 0 }
+        assertFalse(canImportSpotifyQueue(staleFrame, listOf(track.id, next.id)))
+
+        // Reject collection, user playlist, album, metrofuse-prefixed context, and playlistId extras.
+        for (ctx in listOf(
+            "spotify:collection:tracks",
+            "collection:tracks",
+            "spotify:user:alice:playlist:123",
+            "spotify:album:$first",
+            "metrofuse:metrofuse.spotify:spotify:playlist:fixture",
+        )) {
+            assertTrue(isProtectedQueueContext(ctx), "Expected protected context for $ctx")
+            val protectedTrack = track.copy(extras = mapOf("spotify.contextUri" to ctx))
+            assertFalse(canImportSpotifyQueue(PlaybackState(protectedTrack, true, 0, listOf(protectedTrack)), null))
+        }
+        val localPlaylistTrack = track.copy(extras = mapOf("playlistId" to "local-playlist"))
+        assertFalse(canImportSpotifyQueue(PlaybackState(localPlaylistTrack, true, 0, listOf(localPlaylistTrack)), null))
+        assertFalse(canImportSpotifyQueue(PlaybackState(track, true, 0, listOf(track, localPlaylistTrack)), listOf(track.id, localPlaylistTrack.id)))
     }
 
     @Test fun binaryQueueMetadataDecodesDurationArtistAndExplicitFlag() {

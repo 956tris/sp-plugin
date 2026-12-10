@@ -22,13 +22,46 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.math.abs
 
-private val spotifyPlaylistContext = Regex("spotify:(?:(?:user:[^:]+:)?playlist:.+|playlist-format:.+|collection:tracks)", RegexOption.IGNORE_CASE)
+private val spotifyPlaylistContext =
+    Regex("(?:metrofuse:[^:]+:)?(?:spotify:)?(?:(?:user:[^:]+:)?playlist:.+|playlist-format:.+|collection(?::.+)?)", RegexOption.IGNORE_CASE)
+private val spotifyAlbumContext =
+    Regex("(?:metrofuse:[^:]+:)?(?:spotify:)?album:.+", RegexOption.IGNORE_CASE)
 
-internal fun isSpotifyPlaylistContext(uri: String?): Boolean = uri != null && spotifyPlaylistContext.matches(uri)
+internal fun isSpotifyPlaylistContext(uri: String?): Boolean = uri != null && spotifyPlaylistContext.matches(uri.trim())
 
-internal fun canImportSpotifyQueue(playback: PlaybackState, importedQueue: List<String>?): Boolean =
-    !isSpotifyPlaylistContext(playback.track.extras["spotify.contextUri"]) &&
-        (playback.queue.size <= 1 || playback.queue.map(Track::id) == importedQueue)
+internal fun isProtectedQueueContext(uri: String?): Boolean =
+    isSpotifyPlaylistContext(uri) || (uri != null && spotifyAlbumContext.matches(uri.trim()))
+
+private fun hasProtectedQueueExtras(track: Track): Boolean =
+    isProtectedQueueContext(track.extras["spotify.contextUri"]) ||
+        isProtectedQueueContext(track.extras["contextUri"]) ||
+        isProtectedQueueContext(track.extras["queueContext"]) ||
+        !track.extras["playlistId"].isNullOrBlank()
+
+internal fun canImportSpotifyQueue(playback: PlaybackState, importedQueue: List<String>?): Boolean {
+    if (playback.track.id.isBlank() || hasProtectedQueueExtras(playback.track)) return false
+    val queue = playback.queue
+    if (queue.isEmpty()) return false
+    val idx = playback.currentIndex
+    if (idx != null) {
+        if (idx !in queue.indices || queue[idx].id != playback.track.id || hasProtectedQueueExtras(queue[idx])) {
+            return false
+        }
+    } else if (queue.none { it.id == playback.track.id }) {
+        return false
+    }
+    if (queue.any {
+            isSpotifyPlaylistContext(it.extras["spotify.contextUri"]) ||
+                isSpotifyPlaylistContext(it.extras["contextUri"]) ||
+                isSpotifyPlaylistContext(it.extras["queueContext"]) ||
+                !it.extras["playlistId"].isNullOrBlank()
+        }
+    ) {
+        return false
+    }
+    if (queue.size <= 1) return true
+    return importedQueue != null && queue.map(Track::id) == importedQueue
+}
 
 internal interface HistoryActions {
     fun start(
@@ -132,6 +165,7 @@ internal class SpotifyPlaybackHistory(
     private var manager: SpotifyListeningHistoryManager? = null
     private var observer: PlaybackHistoryObserver? = null
     private val queueMutex = Mutex()
+    @Volatile
     private var importedQueue: List<String>? = null
 
     init {
@@ -149,6 +183,9 @@ internal class SpotifyPlaybackHistory(
         accountScope.launch {
             var lastTrackChangeAtMs = 0L
             combine(context.player.state, context.settings.values) { playback, settings ->
+                if (!canImportSpotifyQueue(playback, importedQueue) && playback.track.id.isNotBlank()) {
+                    importedQueue = null
+                }
                 Triple(playback.track.id, playback.playbackInstanceId, settings["queueSyncEnabled"]?.jsonPrimitive?.booleanOrNull == true)
             }.distinctUntilChanged().collectLatest { (_, _, enabled) ->
                 if (enabled) {
@@ -251,9 +288,13 @@ internal class SpotifyPlaybackHistory(
         refresh: Boolean = true,
     ): Boolean = queueMutex.withLock {
         val player = context.player as? UpcomingQueuePlayer ?: return@withLock false
-        if ("replaceUpcomingQueue" !in player.capabilities || !queueSyncEnabled() || snapshot.track.id.isBlank() ||
-            !canImportSpotifyQueue(snapshot, importedQueue)
-        ) return@withLock false
+        if ("replaceUpcomingQueue" !in player.capabilities || !queueSyncEnabled() || snapshot.track.id.isBlank()) {
+            return@withLock false
+        }
+        if (!canImportSpotifyQueue(snapshot, importedQueue)) {
+            importedQueue = null
+            return@withLock false
+        }
         val tracks =
             try {
                 SpotifyCanvasClient.resolveWebPlayerQueue(snapshot.track.legacy(), cookie, refresh = refresh)
@@ -264,9 +305,12 @@ internal class SpotifyPlaybackHistory(
             } ?: return@withLock false
         val value = context.player.state.value
         if (!queueSyncEnabled() || value.playbackInstanceId != snapshot.playbackInstanceId ||
-            value.track.id != snapshot.track.id || value.currentIndex != snapshot.currentIndex ||
-            !canImportSpotifyQueue(value, importedQueue)
+            value.track.id != snapshot.track.id || value.currentIndex != snapshot.currentIndex
         ) return@withLock false
+        if (!canImportSpotifyQueue(value, importedQueue)) {
+            importedQueue = null
+            return@withLock false
+        }
         val current = value.currentIndex ?: return@withLock false
         val upcoming = tracks.map { it.track().owned() }
         val ids = upcoming.map(Track::id)

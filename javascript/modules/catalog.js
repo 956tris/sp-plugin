@@ -51,7 +51,9 @@ export function track(value) {
 }
 export function album(value,tracks=[]) {
   value=unwrap(value);const id=entityId(value?.uri??value?.id,'album'),title=name(value);if(!id||typeof title!=='string')return null;
-  return {id:'spotify:album:'+id,title,artist:arr(value.artists).map(x=>name(unwrap(x))).filter(Boolean).join(', '),artwork:picture(value),tracks,
+  const contextUri='spotify:album:'+id;
+  return {id:contextUri,title,artist:arr(value.artists).map(x=>name(unwrap(x))).filter(Boolean).join(', '),artwork:picture(value),
+    tracks:tracks.map(item=>({...item,extras:{'spotify.contextUri':contextUri,...item.extras}})),
     metadata:{releaseDate:value.release_date??value.date?.isoString,totalTracks:value.total_tracks??value.tracks?.totalCount,explicit:value.contentRating?.label==='EXPLICIT',copyrights:value.copyrights??[],label:value.label,spotify:value}};
 }
 export function artist(value,tracks=[],albums=[]) {
@@ -327,7 +329,7 @@ export class SpotifyCatalog {
         const raw=data.items.map(unwrap);page={items:raw.map(v=>path==='/me/albums'?{album:v}:v),next:raw.length&&(Number.isFinite(Number(data.totalCount))?cursor.offset+raw.length<Number(data.totalCount):raw.length===50)};
       } catch(error) {this.session.check(snapshot);const root=await this.session.rest(path,{limit:50,offset:cursor.offset,...(path==='/me/following'?{type:'artist',after:cursor.after}: {})},snapshot);page=path==='/me/following'?root.artists:root;}
 
-      const items=arr(page.items).map(v=>path==='/me/tracks'?{track:(()=>{const t=track(v);return t?{...t,extras:{...t.extras,likeStatus:'LIKE'}}:null;})()}:path==='/me/albums'?{album:album(v.album)}:path==='/me/following'?{artist:artist(v)}:{playlist:v?.uri==='spotify:collection:tracks'?{id:v.uri,title:'Liked Songs',author:'Spotify',artwork:picture(v),tracks:[]}:playlist(v)}).filter(v=>Object.values(v)[0]);
+      const items=arr(page.items).map(v=>path==='/me/tracks'?{track:(()=>{const t=track(v);return t?{...t,extras:{...t.extras,likeStatus:'LIKE','spotify.contextUri':'spotify:collection:tracks'}}:null;})()}:path==='/me/albums'?{album:album(v.album)}:path==='/me/following'?{artist:artist(v)}:{playlist:v?.uri==='spotify:collection:tracks'?{id:v.uri,title:'Liked Songs',author:'Spotify',artwork:picture(v),tracks:[]}:playlist(v)}).filter(v=>Object.values(v)[0]);
       const next=page.next?{...cursor,offset:cursor.offset+50,after:page.cursors?.after}:cursor.section+1<categories.length?{...cursor,section:cursor.section+1,offset:0}:null;
       if(items.length||!next)return {items,continuation:next?'spotify-library:'+JSON.stringify(next):null,complete:next===null};
       cursor=next;

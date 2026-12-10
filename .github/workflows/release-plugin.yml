@@ -131,7 +131,7 @@ jobs:
 
           Spotify endpoints and Web Player sync are optimized across both native and JavaScript runtimes: GraphQL hash discovery supports open.spotifycdn.com bundles with pre-seeded hashes, Library and catalog requests avoid redundant and rate-limited REST calls, Home parses transformed section labels and attributes artwork, Connect queue sync skips delimiter/meta markers and batch-hydrates upcoming tracks, and rapid track skipping coalesces/debounces state updates without dropping the Dealer WebSocket connection or false-closing on HTTP 409/410 conflicts.
 
-          Queue sync reads Spotify Connect directly and batch-hydrates ID-only entries via decorateContextTracks with binary metadata fallback. It preserves duplicate tracks and leaves an existing MetroFuse playlist in place. Listening history checks Connect for an active playlist before sending playback commands.
+          Queue sync reads Spotify Connect directly and batch-hydrates ID-only entries via decorateContextTracks with binary metadata fallback. It preserves duplicate tracks and never overrides existing MetroFuse queues, playlists, albums, Liked Songs, or queue-transition frames. Listening history checks Connect for an active playlist before sending playback commands.
 
           The Android sign-in flow uses the host SDK's browser and cookie handoff. Native listening history tracks playback when the host omits an occurrence ID and waits for Spotify to acknowledge playback start before reporting the listening threshold. Update to MetroFuse 10.0 Beta for the matching Android WebView implementation.
 

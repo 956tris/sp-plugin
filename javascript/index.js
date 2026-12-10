@@ -1,7 +1,7 @@
 /* Ported from MetroFuse/MetroList legacy Spotify integration. GPL-3.0; see SOURCE. */
 import {SpotifySession,loginRequest,loginUi} from './modules/account.js';
 import {SpotifyCatalog,entityId} from './modules/catalog.js';
-import {SpotifyWebPlayer,isPlaylistContext} from './modules/webplayer.js';
+import {SpotifyWebPlayer,isPlaylistContext,isProtectedQueueContext} from './modules/webplayer.js';
 let host,session,catalog,webplayer,unsubscribe,lastQueueOccurrence,lastQueueKey,lastQueueRefresh=0,lastQueueComplete=false,lastClusterPushSeen=0,importedQueue;
 let pendingPlayback=null,playbackWaiters=[],pumpingPlayback=false;
 
@@ -25,11 +25,28 @@ function ownTrack(track) {
   const fullId='metrofuse:metrofuse.spotify:spotify:track:'+rawId;
   return {...track,id:fullId,extras:{...track.extras,pluginOwner:'metrofuse.spotify',providerTrackId:'spotify:track:'+rawId}};
 }
+function hasProtectedQueueExtras(track) {
+  const extras=track?.extras;
+  if(!extras)return false;
+  return isProtectedQueueContext(extras['spotify.contextUri'])||
+    isProtectedQueueContext(extras.contextUri)||
+    isProtectedQueueContext(extras.queueContext)||
+    Boolean(extras.playlistId&&String(extras.playlistId).trim());
+}
 function canImportQueue(playback) {
-  if (isPlaylistContext(playback.track.extras?.['spotify.contextUri'])) return false;
-  const queue = playback.queue;
-  return !Array.isArray(queue)||queue.length<=1||
-    (queue.length===importedQueue?.length&&queue.every((track,i)=>track.id===importedQueue[i]));
+  if(!playback?.track?.id||hasProtectedQueueExtras(playback.track))return false;
+  const queue=playback.queue;
+  if(!Array.isArray(queue))return true;
+  if(queue.length===0)return false;
+  const idx=Number.isInteger(playback.currentIndex)?playback.currentIndex:-1;
+  if(idx>=0){
+    if(idx>=queue.length||queue[idx]?.id!==playback.track.id||hasProtectedQueueExtras(queue[idx]))return false;
+  } else if(!queue.some(t=>t?.id===playback.track.id)) {
+    return false;
+  }
+  if(queue.some(t=>isPlaylistContext(t?.extras?.['spotify.contextUri'])||isPlaylistContext(t?.extras?.contextUri)||isPlaylistContext(t?.extras?.queueContext)||Boolean(t?.extras?.playlistId&&String(t.extras.playlistId).trim())))return false;
+  if(queue.length<=1)return true;
+  return Boolean(importedQueue&&queue.length===importedQueue.length&&queue.every((t,i)=>t.id===importedQueue[i]));
 }
 async function playbackChanged(playback,revision,isSuperseded=()=>false) {
   if(!session.cookie||revision!==session.revision)return;
@@ -40,7 +57,11 @@ async function playbackChanged(playback,revision,isSuperseded=()=>false) {
   if(isSuperseded()||!session.cookie||revision!==session.revision||!await host.settings.get('queueSyncEnabled'))return;
   if(!host.playerCapabilities?.().includes('replaceUpcomingQueue'))return;
   const occurrence=playback?.playbackInstanceId??playback?.currentIndex??playback?.queueIndex??playback?.track?.id;
-  if(!playback?.track||!playback.playing||!canImportQueue(playback))return;
+  if(!canImportQueue(playback)){
+    if(playback?.track?.id){importedQueue=null;lastQueueKey=null;}
+    return;
+  }
+  if(!playback.playing)return;
   const snapshot=session.snapshot();
   const now=Date.now();
   const due=occurrence!==lastQueueOccurrence||now-lastQueueRefresh>=(lastQueueComplete?15000:3000);
@@ -53,7 +74,10 @@ async function playbackChanged(playback,revision,isSuperseded=()=>false) {
   if(isSuperseded())return;
   const latest=host.playerState?.()??playback;
   if(latest.track?.id!==playback.track.id||latest.playbackInstanceId!==playback.playbackInstanceId||
-     latest.currentIndex!==playback.currentIndex||!canImportQueue(latest))return;
+     latest.currentIndex!==playback.currentIndex||!canImportQueue(latest)){
+    if(latest?.track?.id&&!canImportQueue(latest)){importedQueue=null;lastQueueKey=null;}
+    return;
+  }
   const ownedUpcoming=(result.tracks||[]).map(ownTrack);
   const currentHostQueueIds=Array.isArray(latest.queue)&&Number.isInteger(latest.currentIndex)?latest.queue.slice(latest.currentIndex+1).map(t=>t.id):null;
   const upcomingIds=ownedUpcoming.map(t=>t.id);

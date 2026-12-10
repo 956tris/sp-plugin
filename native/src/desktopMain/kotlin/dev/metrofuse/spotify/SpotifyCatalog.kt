@@ -45,6 +45,7 @@ internal class SpotifyCatalog(
     override suspend fun album(id: String): CatalogAlbum? =
         plugin.accountIfSignedIn {
             SpotifyCanvasClient.resolveAlbum(id, it)?.let { page ->
+                val contextUri = normalizeSpotifyContextUri(page.playlist.id, "album")
                 CatalogAlbum(
                     page.playlist.id,
                     page.playlist.title,
@@ -53,7 +54,7 @@ internal class SpotifyCatalog(
                         .orEmpty(),
                     page.playlist.thumbnail.orEmpty().spotifyCoverUrl(),
                     page.songs.map {
-                        it.track(page.playlist.id)
+                        it.track(contextUri)
                     },
                 )
             }
@@ -92,7 +93,8 @@ internal class SpotifyCatalog(
     override suspend fun playlist(id: String): CatalogPlaylist? =
         plugin.accountIfSignedIn {
             SpotifyCanvasClient.resolvePlaylist(id, it)?.let { page ->
-                page.playlist.playlist(page.songs.map { it.track(page.playlist.id) })
+                val contextUri = normalizeSpotifyContextUri(page.playlist.id, "playlist")
+                page.playlist.playlist(page.songs.map { it.track(contextUri) })
             }
         }
 
@@ -110,7 +112,7 @@ internal class SpotifyCatalog(
                     songs.map { song ->
                         HomeItem(
                             track =
-                                song.track().let { track ->
+                                song.track("spotify:collection:tracks").let { track ->
                                     track.copy(extras = track.extras + ("likeStatus" to "LIKE"))
                                 },
                         )
@@ -128,6 +130,19 @@ internal class SpotifyCatalog(
             require(offset <= items.size) { "INVALID_CONTINUATION" }
             val end = (offset + 100).coerceAtMost(items.size)
             LibraryPage(items.subList(offset, end), if (end < items.size) prefix + end else null, complete = true)
+        }
+
+    private fun normalizeSpotifyContextUri(
+        id: String,
+        type: String,
+    ): String =
+        when {
+            id.equals("collection:tracks", ignoreCase = true) ||
+                id.equals("spotify:collection:tracks", ignoreCase = true) -> "spotify:collection:tracks"
+
+            id.startsWith("spotify:", ignoreCase = true) -> id
+
+            else -> "spotify:$type:$id"
         }
 
     override suspend fun setSongVote(request: SongVoteRequest): Boolean =

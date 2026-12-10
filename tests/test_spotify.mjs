@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {utf8,text,base64,unbase64,sha1,hmacSha1,totp,protoBytes,protoString,protobuf,varint} from '../javascript/modules/encoding.js';
 import {cookieInput,SpotifySession,webLogin} from '../javascript/modules/account.js';
 import {track,album,artist,playlist,entityId,matchTrack,homeShelves,parseCanvas,usableCanvas,lyrics,SpotifyCatalog} from '../javascript/modules/catalog.js';
-import {stateMachineQueue,clusterQueue,machineTrack,dealerMessage,statePayload,historyEvents,SpotifyWebPlayer} from '../javascript/modules/webplayer.js';
+import {stateMachineQueue,clusterQueue,machineTrack,dealerMessage,statePayload,historyEvents,isPlaylistContext,isProtectedQueueContext,SpotifyWebPlayer} from '../javascript/modules/webplayer.js';
 const ID='0000000000000000000001',OTHER='0000000000000000000002',URI='spotify:track:'+ID;
 const raw=(id=ID)=>({id,name:'One',artists:[{id:OTHER,name:'Artist'}],album:{id:OTHER,name:'Album',images:[{url:'https://i.scdn.co/image/cover'}]},duration_ms:180000,external_ids:{isrc:'USAAA0000001'},explicit:true});
 const hex=bytes=>bytes.map(x=>x.toString(16).padStart(2,'0')).join('');
@@ -572,4 +572,113 @@ test('409 during finalization and 410 state conflict do not close Dealer device'
   await assert.rejects(player.reportState({ position: 1000, previousPosition: 0, paused: false }, session.snapshot()), /SPOTIFY_HTTP_410/);
   assert.notEqual(player.device, null);
   assert.equal(closes, 0);
+});
+
+test('playlist, collection, and album contexts are recognized and tagged cleanly', async () => {
+  for (const uri of [
+    'spotify:playlist:' + ID,
+    'spotify:user:alice:playlist:' + ID,
+    'spotify:playlist-format:abc',
+    'spotify:collection:tracks',
+    'collection:tracks',
+    'metrofuse:metrofuse.spotify:spotify:playlist:' + ID
+  ]) {
+    assert.equal(isPlaylistContext(uri), true);
+    assert.equal(isProtectedQueueContext(uri), true);
+  }
+  assert.equal(isPlaylistContext('spotify:album:' + ID), false);
+  assert.equal(isProtectedQueueContext('spotify:album:' + ID), true);
+
+  const albumValue = album(raw().album, [track(raw())]);
+  assert.equal(albumValue.tracks[0].extras['spotify.contextUri'], 'spotify:album:' + OTHER);
+
+  const session = ready(() => { throw Error('REST not expected'); });
+  session.graph = async () => ({
+    data: { me: { library: { tracks: { totalCount: 1, items: [{ track: { _uri: URI, data: { ...raw(), id: undefined } } }] } } } }
+  });
+  const likedPage = await new SpotifyCatalog(session).library({ likedSongsOnly: true });
+  assert.equal(likedPage.items[0].track.extras['spotify.contextUri'], 'spotify:collection:tracks');
+  assert.equal(likedPage.items[0].track.extras.likeStatus, 'LIKE');
+});
+
+test('queue sync never overrides playlists, Liked Songs, albums, empty queues, or stale transition frames', async () => {
+  await import('../javascript/index.js');
+  const THIRD = '0000000000000000000003';
+  const replaced = [];
+  const registered = {};
+  let latestPlayback = null;
+  const host = authHost(async req => {
+    if (req.url.includes('api.github.com')) return response({ files: { 'nuances.json': { content: JSON.stringify([{ s: 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ', v: 1 }]) } } });
+    if (req.url.endsWith('/api/server-time')) return response({ serverTime: Math.floor(Date.now() / 1000) });
+    if (req.url.includes('/api/token?')) return response({ accessToken: 'web', accessTokenExpirationTimestampMs: Date.now() + 3600000, isAnonymous: false });
+    if (req.url.includes('pathfinder')) return response({ data: { me: { profile: { name: 'Tester', username: 'tester' } } } });
+    if (req.url.includes('apresolve')) return response({ 'dealer-g2': ['dealer.spotify.com'], spclient: ['spclient.spotify.com'] });
+    if (req.url.endsWith('/connect-state/v1/cluster')) {
+      return response({
+        player_state: {
+          track: { uri: latestPlayback?.track?.extras?.['spotify.uri'] ?? URI, metadata: { name: 'Current', artist_name: 'Artist', duration: 180000 } },
+          next_tracks: [{ uri: 'spotify:track:' + OTHER, metadata: { name: 'Radio Next', artist_name: 'Artist', duration: 180000 } }]
+        }
+      });
+    }
+    return response({});
+  });
+  Object.assign(host, {
+    settings: { get: async key => key === 'queueSyncEnabled' },
+    login: v => { registered.login = v; },
+    loginState() {},
+    home() {},
+    search() {},
+    catalog() {},
+    metadataSource() {},
+    lyrics() {},
+    service() {},
+    on: (key, fn) => { registered[key] = fn; return () => {}; },
+    playerCapabilities: () => ['replaceUpcomingQueue'],
+    playerState: () => latestPlayback,
+    replaceUpcomingQueue: async tracks => { replaced.push(tracks.map(t => t.id)); }
+  });
+
+  await globalThis.plugin.init(host);
+  try {
+    await registered.login.login({ values: { cookie: 'sp_dc=test' } });
+    const single = { ...track(raw(ID)), id: 'metrofuse:metrofuse.spotify:' + URI };
+    latestPlayback = { track: single, playing: true, position: 0, currentIndex: 0, playbackInstanceId: 'radio-1', queue: [single] };
+    await registered.playback_changed(latestPlayback);
+    assert.equal(replaced.length, 1);
+    const importedIds = [single.id, ...replaced[0]];
+
+    // Stale transition frame: currentSong switched to THIRD while queue/index still reflect old importedQueue!
+    const playlistSong = {
+      ...track(raw(THIRD)),
+      id: 'metrofuse:metrofuse.spotify:spotify:track:' + THIRD,
+      extras: { 'spotify.uri': 'spotify:track:' + THIRD, 'spotify.contextUri': 'spotify:playlist:' + OTHER }
+    };
+    const plainPlaylistSong = { ...track(raw(THIRD)), id: 'metrofuse:metrofuse.spotify:spotify:track:' + THIRD };
+    latestPlayback = {
+      track: plainPlaylistSong,
+      playing: true,
+      position: 0,
+      currentIndex: 0,
+      playbackInstanceId: 'pl-1',
+      queue: importedIds.map(id => ({ id, title: 'Old' }))
+    };
+    await registered.playback_changed(latestPlayback);
+    assert.equal(replaced.length, 1);
+
+    // 1-song playlist, Liked Song, album track, empty queue, and mixed queue with playlistId must never override.
+    for (const bad of [
+      { track: playlistSong, playing: true, position: 0, currentIndex: 0, playbackInstanceId: 'p1', queue: [playlistSong] },
+      { track: { ...single, extras: { ...single.extras, 'spotify.contextUri': 'spotify:collection:tracks' } }, playing: true, position: 0, currentIndex: 0, playbackInstanceId: 'p2', queue: [single] },
+      { track: { ...single, extras: { ...single.extras, 'spotify.contextUri': 'spotify:album:' + OTHER } }, playing: true, position: 0, currentIndex: 0, playbackInstanceId: 'p3', queue: [single] },
+      { track: single, playing: true, position: 0, currentIndex: 0, playbackInstanceId: 'p4', queue: [] },
+      { track: single, playing: true, position: 0, currentIndex: 0, playbackInstanceId: 'p5', queue: [single, { ...single, id: 'other', extras: { playlistId: 'local-pl-1' } }] }
+    ]) {
+      latestPlayback = bad;
+      await registered.playback_changed(bad);
+      assert.equal(replaced.length, 1);
+    }
+  } finally {
+    await globalThis.plugin.dispose();
+  }
 });
