@@ -27,6 +27,7 @@ class SpotifyListeningHistoryManager(
     var minSongDuration: Int = 30,
     var reportDelayPercent: Float = 0.5f,
     var reportDelaySeconds: Int = 50,
+    var startDebounceMs: Long = 350L,
 ) {
     private val resolveMutex = Mutex()
     private val historyIoMutex = Mutex()
@@ -78,6 +79,9 @@ class SpotifyListeningHistoryManager(
     private var spotifyPresenceActive = false
 
     @Volatile
+    private var lastSongStartWallMs: Long = 0L
+
+    @Volatile
     private var currentStateMachineId: String = SpotifyCanvasClient.newListeningHistoryStateMachineId()
 
     @Volatile
@@ -116,6 +120,7 @@ class SpotifyListeningHistoryManager(
         activePlaybackPositionMs = 0L
         activePlaybackPositionStartedAtMs = 0L
         lastPlaybackControlPaused = null
+        lastSongStartWallMs = 0L
         setSpotifyPresenceActive(false)
         currentStateMachineId = SpotifyCanvasClient.newListeningHistoryStateMachineId()
         currentTrackStateId = SpotifyCanvasClient.newListeningHistoryStateId()
@@ -177,7 +182,11 @@ class SpotifyListeningHistoryManager(
         lastPlaybackControlPaused = false
         currentTrackStateId = SpotifyCanvasClient.newListeningHistoryStateId()
         startReportTimer(metadata, duration)
-        startSpotifyPlaybackSession(metadata, duration, activePlaybackPositionMs)
+        val nowWallMs = System.currentTimeMillis()
+        val rapidSkip = lastSongStartWallMs > 0L && nowWallMs - lastSongStartWallMs < 1_500L
+        lastSongStartWallMs = nowWallMs
+        val debounceMs = if (rapidSkip) startDebounceMs.coerceAtLeast(0L) else 0L
+        startSpotifyPlaybackSession(metadata, duration, activePlaybackPositionMs, debounceMs = debounceMs)
     }
 
     fun onSongStop() {
@@ -198,6 +207,7 @@ class SpotifyListeningHistoryManager(
         activePlaybackPositionMs = 0L
         activePlaybackPositionStartedAtMs = 0L
         lastPlaybackControlPaused = null
+        lastSongStartWallMs = 0L
         setSpotifyPresenceActive(false)
     }
 
@@ -332,6 +342,7 @@ class SpotifyListeningHistoryManager(
         metadata: MediaMetadata,
         duration: Long? = null,
         initialPositionMs: Long = 0L,
+        debounceMs: Long = 0L,
     ) {
         if (SpotifyCanvasClient.isListeningHistoryBackedOff()) return
         val mediaId = metadata.id
@@ -348,8 +359,15 @@ class SpotifyListeningHistoryManager(
         resolvingMediaId = mediaId
         startJob =
             scope.launch(Dispatchers.IO) {
-                historyIoMutex.withLock {
-                    try {
+                try {
+                    if (debounceMs > 0L) {
+                        delay(debounceMs)
+                        if (!songStarted || songStartedAtMs != startedAtMs || activeMediaId != mediaId) {
+                            return@launch
+                        }
+                    }
+                    historyIoMutex.withLock {
+                        if (!songStarted || songStartedAtMs != startedAtMs || activeMediaId != mediaId) return@withLock
                         val cookie = cookieProvider()?.takeIf { it.isNotBlank() } ?: return@withLock
                         val spotifyUri =
                             resolveSpotifyUriForActive(metadata, cookie, mediaId)
@@ -390,10 +408,10 @@ class SpotifyListeningHistoryManager(
                             finalizePendingSpotifyPlaybackSession(nextPlaybackId = nextPlaybackId)
                             onSpotifyAutoplayQueueReady(metadata)
                         }
-                    } finally {
-                        if (resolvingMediaId == mediaId) {
-                            resolvingMediaId = null
-                        }
+                    }
+                } finally {
+                    if (resolvingMediaId == mediaId) {
+                        resolvingMediaId = null
                     }
                 }
             }
@@ -437,7 +455,7 @@ class SpotifyListeningHistoryManager(
         val positionMs = finalizationPositionMs(durationMs)
         val stateMachineId = currentStateMachineId
         val stateId = currentTrackStateId
-        if (!songStarted || startedAtMs <= 0L || durationMs <= minSongDuration * 1000L) return null
+        if (!songStarted || !activeSpotifySessionStarted || startedAtMs <= 0L || durationMs <= minSongDuration * 1000L) return null
         return spotifyUri
             ?.let {
                 PendingSpotifyFinalization(

@@ -7,6 +7,8 @@ import dev.metrofuse.spotify.legacy.PlaylistItem
 import dev.metrofuse.spotify.legacy.SongItem
 import dev.metrofuse.spotify.legacy.SpotifyArtistOverview
 import dev.metrofuse.spotify.legacy.SpotifyCanvasClient
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.*
 
 internal class SpotifyCatalog(
@@ -59,17 +61,32 @@ internal class SpotifyCatalog(
 
     override suspend fun artist(id: String): CatalogArtist? =
         plugin.accountIfSignedIn {
-            val page = SpotifyCanvasClient.resolveArtist(id, it) ?: return@accountIfSignedIn null
             val overview = SpotifyCanvasClient.resolveArtistOverview(id, it)
-            CatalogArtist(
-                page.playlist.id,
-                page.playlist.title,
-                page.playlist.thumbnail.orEmpty().spotifyCoverUrl(),
-                page.songs.map {
-                    it.track()
-                },
-                overview?.popularReleases.orEmpty().map { it.album() },
-            )
+            if (overview != null && !overview.name.isNullOrBlank()) {
+                val normalizedId =
+                    id
+                        .substringAfterLast(':')
+                        .substringAfterLast('/')
+                        .substringBefore('?')
+                CatalogArtist(
+                    "spotify:artist:$normalizedId",
+                    overview.name,
+                    overview.thumbnail.orEmpty().spotifyCoverUrl(),
+                    overview.topTracks.map { trackItem -> trackItem.track() },
+                    overview.popularReleases.map { albumItem -> albumItem.album() },
+                )
+            } else {
+                val page = SpotifyCanvasClient.resolveArtist(id, it) ?: return@accountIfSignedIn null
+                CatalogArtist(
+                    page.playlist.id,
+                    page.playlist.title,
+                    page.playlist.thumbnail.orEmpty().spotifyCoverUrl(),
+                    page.songs.map { song ->
+                        song.track()
+                    },
+                    overview?.popularReleases.orEmpty().map { albumItem -> albumItem.album() },
+                )
+            }
         }
 
     override suspend fun playlist(id: String): CatalogPlaylist? =
@@ -87,30 +104,27 @@ internal class SpotifyCatalog(
                     require(cursor.startsWith(prefix) && cursor.length < 80) { "INVALID_CONTINUATION" }
                     cursor.removePrefix(prefix).toInt().also { require(it >= 0) }
                 } ?: 0
+            if (request.likedSongsOnly) {
+                val (songs, total) = SpotifyCanvasClient.resolveSavedTracksPage(it, offset, 100)
+                val items =
+                    songs.map { song ->
+                        HomeItem(
+                            track =
+                                song.track().let { track ->
+                                    track.copy(extras = track.extras + ("likeStatus" to "LIKE"))
+                                },
+                        )
+                    }
+                val nextOffset = offset + songs.size
+                val hasMore = songs.isNotEmpty() && (total?.let { expected -> nextOffset < expected } ?: (songs.size >= 100))
+                return@account LibraryPage(items, if (hasMore) prefix + nextOffset else null, complete = !hasMore)
+            }
             val items =
-                if (request.likedSongsOnly) {
-                    SpotifyCanvasClient
-                        .resolvePlaylist("spotify:collection:tracks", it)
-                        ?.songs
-                        .orEmpty()
-                        .map { song ->
-                            HomeItem(
-                                track =
-                                    song.track().let { track ->
-                                        track.copy(
-                                            extras =
-                                                track.extras + ("likeStatus" to "LIKE"),
-                                        )
-                                    },
-                            )
-                        }
-                } else {
-                    SpotifyCanvasClient
-                        .resolveLibraryPage(it)
-                        ?.shelves()
-                        .orEmpty()
-                        .flatMap { shelf -> shelf.items }
-                }
+                SpotifyCanvasClient
+                    .resolveLibraryPage(it)
+                    ?.shelves()
+                    .orEmpty()
+                    .flatMap { shelf -> shelf.items }
             require(offset <= items.size) { "INVALID_CONTINUATION" }
             val end = (offset + 100).coerceAtMost(items.size)
             LibraryPage(items.subList(offset, end), if (end < items.size) prefix + end else null, complete = true)
@@ -151,28 +165,45 @@ internal class SpotifyCatalog(
             val source = base.copy(id = request.identity.identifiers["spotify"] ?: base.id)
             val uri = SpotifyCanvasClient.resolveTrackUriForMix(source.legacy(), cookie) ?: return@accountIfSignedIn null
             val fields =
-                buildMap<String, JsonElement> {
-                    put("spotify.uri", JsonPrimitive(uri))
-                    SpotifyCanvasClient.resolveTrackMetadata(uri, cookie)?.track()?.let { track ->
-                        put("title", JsonPrimitive(track.title))
-                        put("artist", JsonPrimitive(track.artist))
-                        put("album", JsonPrimitive(track.album))
-                        put("duration", JsonPrimitive(track.duration))
-                        put("artwork", JsonPrimitive(track.artwork))
-                        track.extras.forEach { (key, value) -> put(key, JsonPrimitive(value)) }
-                    }
-                    SpotifyCanvasClient.resolveTrackIsrc(uri, cookie)?.let { put("isrc", JsonPrimitive(it)) }
-                    if (enabled("mixMetadataEnabled")) {
-                        SpotifyCanvasClient.resolveMixMetadata(source.legacy(), cookie)?.let { mix ->
-                            mix.bpm?.let { put("bpm", JsonPrimitive(it)) }
-                            mix.keySignature?.let { put("keySignature", JsonPrimitive(it)) }
-                            mix.timeSignature?.let { put("timeSignature", JsonPrimitive(it)) }
+                coroutineScope {
+                    val trackMetaDeferred = async { SpotifyCanvasClient.resolveTrackMetadata(uri, cookie)?.track() }
+                    val isrcDeferred = async { SpotifyCanvasClient.resolveTrackIsrc(uri, cookie) }
+                    val mixDeferred =
+                        if (enabled("mixMetadataEnabled")) {
+                            async { SpotifyCanvasClient.resolveMixMetadata(source.legacy(), cookie) }
+                        } else {
+                            null
                         }
-                    }
-                    if (enabled("canvasEnabled")) {
-                        SpotifyCanvasClient.resolveBackground(source.legacy(), cookie)?.let { canvas ->
-                            put("canvasUrl", JsonPrimitive(canvas.url))
-                            put("canvasHeaders", buildJsonObject { canvas.headers.forEach { (key, value) -> put(key, value) } })
+                    val canvasDeferred =
+                        if (enabled("canvasEnabled")) {
+                            async { SpotifyCanvasClient.resolveBackground(source.legacy(), cookie) }
+                        } else {
+                            null
+                        }
+                    val trackMeta = trackMetaDeferred.await()
+                    val isrc = isrcDeferred.await()
+                    val mix = mixDeferred?.await()
+                    val canvas = canvasDeferred?.await()
+
+                    buildMap<String, JsonElement> {
+                        put("spotify.uri", JsonPrimitive(uri))
+                        trackMeta?.let { track ->
+                            put("title", JsonPrimitive(track.title))
+                            put("artist", JsonPrimitive(track.artist))
+                            put("album", JsonPrimitive(track.album))
+                            put("duration", JsonPrimitive(track.duration))
+                            put("artwork", JsonPrimitive(track.artwork))
+                            track.extras.forEach { (key, value) -> put(key, JsonPrimitive(value)) }
+                        }
+                        isrc?.let { put("isrc", JsonPrimitive(it)) }
+                        mix?.let {
+                            it.bpm?.let { bpm -> put("bpm", JsonPrimitive(bpm)) }
+                            it.keySignature?.let { key -> put("keySignature", JsonPrimitive(key)) }
+                            it.timeSignature?.let { ts -> put("timeSignature", JsonPrimitive(ts)) }
+                        }
+                        canvas?.let {
+                            put("canvasUrl", JsonPrimitive(it.url))
+                            put("canvasHeaders", buildJsonObject { it.headers.forEach { (key, value) -> put(key, value) } })
                             put("canvasProvider", JsonPrimitive("spotify"))
                         }
                     }
@@ -189,6 +220,7 @@ internal class SpotifyCatalog(
                     request.artist,
                     (request.duration / 1000).coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
                     cookie,
+                    directTrackId = request.identity.identifiers["spotify"] ?: request.identity.canonicalId,
                 )?.let { result -> LyricsResult(parseLrc(result.lrc), "Spotify") }
         }
     }

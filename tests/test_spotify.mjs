@@ -253,3 +253,323 @@ test('history starts a namespaced host track and reacquires state after Dealer c
   assert.equal(batches[0].messages[0].message.play_track, URI);
   await player.stop();
 });
+
+test('open.spotifycdn.com hash discovery extracts all ops and prioritizes matching webpack chunks', async () => {
+  const fetched = [];
+  const session = ready(async req => {
+    fetched.push(req.url);
+    if (req.url === 'https://open.spotify.com/') {
+      return response('<script src="https://open.spotifycdn.com/cdn/build/web-player/web-player.11111111.js"></script>');
+    }
+    if (req.url.endsWith('/web-player.11111111.js')) {
+      return response('({1:"xpui-other-1",2:"xpui-other-2",3:"xpui-other-3",4:"xpui-other-4",5:"xpui-routes-search"},{1:"aaaaaaaa",2:"aaaaaaab",3:"aaaaaaac",4:"aaaaaaad",5:"bbbbbbbb"});["extraOp","query","' + '1'.repeat(64) + '"]');
+    }
+    if (req.url.endsWith('/xpui-routes-search.bbbbbbbb.js')) {
+      return response('["searchCustomOp","query","' + '2'.repeat(64) + '"]');
+    }
+    return response('', 404);
+  });
+  await session.discoverHashes(new Set(['searchCustomOp']));
+  assert.equal(session.hashes.get('extraOp'), '1'.repeat(64));
+  assert.equal(session.hashes.get('searchCustomOp'), '2'.repeat(64));
+  assert.equal(fetched.includes('https://open.spotifycdn.com/cdn/build/web-player/xpui-other-4.aaaaaaad.js'), false);
+});
+
+test('homeShelves prioritizes content.data over HomeRecsItemData and parses transformedLabel and attributes image', () => {
+  const shelves = homeShelves({
+    data: {
+      home: {
+        sectionContainer: {
+          sections: {
+            items: [{
+              data: { __typename: 'HomeGenericSectionData', title: { transformedLabel: 'Popular radio' } },
+              sectionItems: {
+                items: [{
+                  data: { __typename: 'HomeRecsItemData' },
+                  content: {
+                    __typename: 'PlaylistResponseWrapper',
+                    data: {
+                      __typename: 'Playlist',
+                      uri: 'spotify:playlist:' + OTHER,
+                      name: 'Daily Mix',
+                      attributes: [{ key: 'image_url', value: 'https://pickasso.spotifycdn.com/image/abc' }]
+                    }
+                  }
+                }]
+              }
+            }]
+          }
+        }
+      }
+    }
+  });
+  assert.equal(shelves.length, 1);
+  assert.equal(shelves[0].title, 'Popular radio');
+  assert.equal(shelves[0].items[0].playlist.id, 'spotify:playlist:' + OTHER);
+  assert.equal(shelves[0].items[0].playlist.artwork, 'https://pickasso.spotifycdn.com/image/abc');
+});
+
+test('album uses getAlbum in a single GraphQL call when tracks are populated', async () => {
+  const ops = [];
+  const session = ready(() => { throw Error('REST not expected'); });
+  session.graph = async (op) => {
+    ops.push(op);
+    return {
+      data: {
+        albumUnion: {
+          __typename: 'Album',
+          uri: 'spotify:album:' + OTHER,
+          name: 'RAM',
+          coverArt: { sources: [{ url: 'https://i.scdn.co/image/cover', width: 640 }] },
+          artists: { items: [{ profile: { name: 'Daft Punk' }, uri: 'spotify:artist:' + OTHER }] },
+          tracksV2: {
+            totalCount: 1,
+            items: [{ track: { uri: URI, name: 'One', duration: { totalMilliseconds: 180000 }, artists: { items: [{ profile: { name: 'Daft Punk' }, uri: 'spotify:artist:' + OTHER }] } } }]
+          }
+        }
+      }
+    };
+  };
+  const catalog = new SpotifyCatalog(session);
+  const res = await catalog.album(OTHER);
+  assert.deepEqual(ops, ['getAlbum']);
+  assert.equal(res.title, 'RAM');
+  assert.equal(res.tracks.length, 1);
+  assert.equal(res.tracks[0].album, 'RAM');
+});
+
+test('liked sends libraryItemUris and recent parses GraphQL recents entity and group_metadata', async () => {
+  const calls = [];
+  const session = ready(() => { throw Error('REST not expected'); });
+  session.graph = async (op, vars) => {
+    calls.push([op, vars]);
+    if (op === 'recents') {
+      const b64Meta = base64(utf8('prefix ' + URI + ' suffix'));
+      return {
+        data: {
+          lists: [{
+            items: {
+              items: [
+                { entity: { _uri: 'spotify:track:' + OTHER } },
+                { entity: null, formatListAttributes: [{ key: 'group_metadata', value: b64Meta }] }
+              ]
+            }
+          }]
+        }
+      };
+    }
+    if (op === 'decorateContextTracks') {
+      return { data: { tracks: [raw(OTHER), raw(ID)] } };
+    }
+    return { data: {} };
+  };
+  const catalog = new SpotifyCatalog(session);
+  assert.equal(await catalog.liked({ trackId: URI, vote: 'LIKE' }), true);
+  assert.deepEqual(calls[0], ['addToLibrary', { libraryItemUris: [URI], interactionId: null }]);
+  assert.equal(await catalog.liked({ trackId: URI, vote: 'INDIFFERENT' }), true);
+  assert.deepEqual(calls[1], ['removeFromLibrary', { libraryItemUris: [URI] }]);
+  const rec = await catalog.recent(10);
+  assert.deepEqual(rec.tracks.map(t => t.id), ['spotify:track:' + OTHER, URI]);
+});
+
+test('Connect parses multi-artist entries, skips delimiter/meta markers, and batch hydrates queue', async () => {
+  const m = machineTrack({
+    uri: URI,
+    metadata: {
+      name: 'Trance',
+      artist_name: 'Metro Boomin',
+      artist_uri: 'spotify:artist:' + ID,
+      'artist_name:1': 'Travis Scott',
+      'artist_uri:1': 'spotify:artist:' + OTHER
+    }
+  });
+  assert.equal(m.artist, 'Metro Boomin, Travis Scott');
+
+  const cluster = clusterQueue({
+    player_state: {
+      track: { uri: URI, metadata: { name: 'One', artist_name: 'Artist' } },
+      next_tracks: [
+        { uri: 'spotify:track:' + OTHER },
+        { uri: 'spotify:meta:page:1', metadata: { hidden: 'true' } },
+        { uri: 'spotify:delimiter', metadata: { hidden: 'true' } }
+      ]
+    }
+  }, { allowSparse: true });
+  assert.equal(cluster.tracks.length, 2);
+
+  let batchHydrated = 0;
+  const session = ready(() => { throw Error('No protobuf fallback expected when batch succeeds'); });
+  const player = new SpotifyWebPlayer(session, {
+    async hydrate(items) {
+      batchHydrated++;
+      return items.map(it => track(raw(entityId(it.uri))));
+    }
+  });
+  const hydrated = await player.hydrateQueue({ ...cluster, webgate: 'https://spclient.spotify.com' }, session.snapshot());
+  assert.equal(batchHydrated, 1);
+  assert.equal(hydrated.tracks.length, 2);
+  assert.equal(hydrated.tracks[1].id, 'spotify:track:' + OTHER);
+});
+
+test('requestState caches state-machine queue and survives brief Connect lag; desktopToken allows spotify.com/pair', async () => {
+  const session = ready(async request => {
+    if (request.url.endsWith('/device/authorize')) return response({ device_code: 'device', user_code: 'ABCD', verification_uri_complete: 'https://spotify.com/pair?code=ABCD' });
+    if (request.url.startsWith('https://spotify.com/pair')) return response('', 302, { headers: { Location: 'https://accounts.spotify.com/pair/confirm?flow_ctx=ctx%3A1' } });
+    if (request.url.includes('/pair/confirm')) return response('<script id="__NEXT_DATA__">{"props":{"initialToken":"csrf"}}</script>', 200, { finalUrl: request.url });
+    if (request.url.includes('/pair/api/resolve')) return response({ result: 'ok' });
+    if (request.url.endsWith('/api/token')) return response({ access_token: 'desktop', expires_in: 3600 });
+    throw Error('Unexpected: ' + request.url);
+  });
+  assert.equal(await session.desktopToken(), 'desktop');
+
+  const player = new SpotifyWebPlayer(session, {});
+  player.open = async () => ({ deviceId: 'dev', webgate: 'https://spclient.spotify.com' });
+  player.readConnectCluster = async () => ({});
+  player.post = async () => ({});
+  player.waitCommand = async () => ({ state_machine: machine, state_ref: { state_index: 0 } });
+  const state = await player.requestState(track(raw()), session.snapshot());
+  assert.equal(state.tracks.length, 3);
+  player.current = { trackUri: URI, startedAtMs: Date.now() };
+  player.readConnectCluster = async () => ({ player_state: { track: { uri: 'spotify:track:' + OTHER, metadata: { name: 'Old' } }, next_tracks: [] } });
+  const q = await player.queue({ track: track(raw()), refresh: true });
+  assert.equal(q.current.id, URI);
+  assert.deepEqual(q.tracks.map(t => t.id), [URI, 'spotify:track:' + OTHER]);
+});
+
+test('spam skipping coalesces rapid playback_changed events and survives 409/410 without killing Dealer', async () => {
+  await import('../javascript/index.js');
+  const ids = Array.from({ length: 12 }, (_, i) => String(i + 1).padStart(22, '0'));
+  const makeTrack = i => ({
+    ...track(raw(ids[i])),
+    id: 'spotify:track:' + ids[i],
+    title: 'Track ' + (i + 1),
+    extras: { 'spotify.uri': 'spotify:track:' + ids[i] }
+  });
+  const makeMachine = id => ({
+    state_machine_id: 'sm-' + id,
+    tracks: [
+      { uri: 'spotify:track:' + id, metadata: { name: 'Track', artist_name: 'Artist', duration: 180000 }, logData: { playbackId: 'pb-' + id } },
+      { uri: 'spotify:track:' + OTHER, metadata: { name: 'Next', artist_name: 'Artist', duration: 180000 } }
+    ],
+    states: [
+      { state_id: 'st-' + id, track: 0, transitions: { show_next: { state_index: 1 } } },
+      { state_id: 'st-next-' + id, track: 1, transitions: {} }
+    ]
+  });
+
+  const playCommands = [];
+  let releaseFirstCommand;
+  const firstCommandStarted = new Promise(resolve => { releaseFirstCommand = { signal: resolve }; });
+  let firstCommandGate;
+  const gatePromise = new Promise(resolve => { firstCommandGate = resolve; });
+  let socketOpens = 0, socketCloses = 0;
+  const dealerEvents = [];
+  const replacedQueues = [];
+  let latestPlayback = null;
+  const registered = {};
+
+  const host = authHost(async req => {
+    if (req.url.includes('api.github.com')) return response({ files: { 'nuances.json': { content: JSON.stringify([{ s: 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ', v: 1 }]) } } });
+    if (req.url.endsWith('/api/server-time')) return response({ serverTime: Math.floor(Date.now() / 1000) });
+    if (req.url.includes('/api/token?')) return response({ accessToken: 'web', accessTokenExpirationTimestampMs: Date.now() + 3600000, isAnonymous: false });
+    if (req.url.includes('clienttoken')) return response({ granted_token: { token: 'ct', refresh_after_seconds: 3600 } });
+    if (req.url.includes('pathfinder')) return response({ data: { me: { profile: { name: 'Tester', username: 'tester' } } } });
+    if (req.url.includes('apresolve')) return response({ 'dealer-g2': ['dealer.spotify.com'], spclient: ['spclient.spotify.com'] });
+    if (req.url.includes('/track-playback/v1/devices/') && req.method === 'PUT') return response({});
+    if (req.url.endsWith('/track-playback/v1/devices')) return response({ initial_seq_num: 1 });
+    if (req.url.includes('/connect-state/v1/cluster')) {
+      const lastId = playCommands.at(-1) ?? ids[0];
+      return response({ active_device_id: 'dev', player_state: { track: { uri: 'spotify:track:' + lastId, metadata: { name: 'Track', artist_name: 'Artist', duration: 180000 } }, next_tracks: [{ uri: 'spotify:track:' + OTHER, metadata: { name: 'Next', artist_name: 'Artist', duration: 180000 } }] } });
+    }
+    if (req.url.includes('/command/from/')) {
+      const skipUri = JSON.parse(req.body).command.options.skip_to.track_uri;
+      const trackId = skipUri.split(':').at(-1);
+      playCommands.push(trackId);
+      if (playCommands.length === 1) {
+        firstCommandStarted && releaseFirstCommand.signal();
+        await gatePromise;
+      }
+      dealerEvents.push({
+        type: 'text',
+        text: JSON.stringify({
+          type: 'message',
+          uri: 'hm://track-playback/v1/command',
+          payloads: [{ type: 'replace_state', state_machine: makeMachine(trackId), state_ref: { state_index: 0 } }]
+        })
+      });
+      return response({});
+    }
+    if (req.url.endsWith('/melody/v1/msg/batch')) return response({});
+    return response({});
+  });
+
+  Object.assign(host, {
+    settings: { get: async key => key === 'historyEnabled' || key === 'queueSyncEnabled' },
+    login: v => { registered.login = v; },
+    loginState() {},
+    home() {},
+    search() {},
+    catalog() {},
+    metadataSource() {},
+    lyrics() {},
+    service() {},
+    on: (key, fn) => { registered[key] = fn; return () => {}; },
+    playerCapabilities: () => ['replaceUpcomingQueue'],
+    playerState: () => latestPlayback,
+    replaceUpcomingQueue: async tracks => { replacedQueues.push(tracks.map(t => t.id)); },
+    socket: {
+      open: async () => {
+        socketOpens++;
+        dealerEvents.push({ type: 'text', text: JSON.stringify({ type: 'message', headers: { 'Spotify-Connection-Id': 'conn-1' }, payloads: [] }) });
+        return 'sock-' + socketOpens;
+      },
+      receive: async () => dealerEvents.shift() ?? null,
+      close: async () => { socketCloses++; },
+      send: async () => {}
+    }
+  });
+
+  await globalThis.plugin.init(host);
+  try {
+    await registered.login.login({ values: { cookie: 'sp_dc=test' } });
+    latestPlayback = { track: makeTrack(0), playing: true, position: 0, currentIndex: 0, playbackInstanceId: 'occ-1' };
+    const p0 = registered.playback_changed(latestPlayback);
+    await firstCommandStarted;
+
+    const spamPromises = [];
+    for (let i = 1; i < 12; i++) {
+      latestPlayback = { track: makeTrack(i), playing: true, position: 0, currentIndex: i, playbackInstanceId: 'occ-' + (i + 1) };
+      spamPromises.push(registered.playback_changed(latestPlayback));
+    }
+    firstCommandGate();
+    await Promise.all([p0, ...spamPromises]);
+
+    assert.equal(socketOpens, 1);
+    assert.equal(socketCloses, 0);
+    assert.equal(playCommands.length, 2);
+    assert.deepEqual(playCommands, [ids[0], ids[11]]);
+    assert.ok(replacedQueues.length >= 1);
+    assert.deepEqual(replacedQueues.at(-1), ['metrofuse:metrofuse.spotify:spotify:track:' + OTHER]);
+  } finally {
+    await globalThis.plugin.dispose();
+  }
+});
+
+test('409 during finalization and 410 state conflict do not close Dealer device', async () => {
+  const session = ready(async req => {
+    if (req.url.endsWith('/state')) return response({}, JSON.parse(req.body).debug_source === 'track_data_finalized' ? 409 : 410);
+    return response({});
+  });
+  let closes = 0;
+  session.host.socket = { close: async () => { closes++; } };
+  const player = new SpotifyWebPlayer(session, {});
+  player.device = { id: 'sock', revision: session.revision, created: Date.now(), webgate: 'https://spclient.spotify.com', deviceId: 'dev', sequence: 0 };
+  player.current = { stateMachineId: 'sm', stateId: 's0', trackUri: URI, hostTrackId: URI, durationMs: 180000, playbackId: 'pb', sessionId: '1', correlationId: 'c', startedAtMs: 1, lastPosition: 1000, playedMs: 1000 };
+  await assert.rejects(player.finish(session.snapshot()), /SPOTIFY_HTTP_409/);
+  assert.notEqual(player.device, null);
+  assert.equal(closes, 0);
+  player.current = { stateMachineId: 'sm', stateId: 's0', trackUri: URI, hostTrackId: URI, durationMs: 180000, playbackId: 'pb', sessionId: '2', correlationId: 'c', startedAtMs: 2, lastPosition: 1000, playedMs: 1000 };
+  await assert.rejects(player.reportState({ position: 1000, previousPosition: 0, paused: false }, session.snapshot()), /SPOTIFY_HTTP_410/);
+  assert.notEqual(player.device, null);
+  assert.equal(closes, 0);
+});

@@ -211,6 +211,10 @@ object SpotifyHomeFeedParser {
             obj("albumOfTrack")?.obj("coverArt"),
             obj("album")?.obj("coverArt"),
         ).firstNotNullOfOrNull { it?.findSpotifyImageUrl() }
+            ?: array("attributes")
+                ?.firstNotNullOfOrNull { el ->
+                    el.obj?.takeIf { it.string("key") == "image_url" }?.string("value")
+                }?.takeIf { it.startsWith("http", ignoreCase = true) }
 
     private fun JsonObject.findSpotifyImageUrl(depth: Int = 0): String? {
         if (depth > 6) return null
@@ -233,6 +237,7 @@ object SpotifyHomeFeedParser {
 
     private fun JsonObject.spotifyLabel(): String? =
         string("transformedLabel")
+            ?: string("translatedBaseText")
             ?: string("text")
             ?: string("label")
             ?: string("name")

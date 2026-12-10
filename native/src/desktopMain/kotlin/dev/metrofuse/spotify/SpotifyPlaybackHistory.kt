@@ -138,19 +138,34 @@ internal class SpotifyPlaybackHistory(
         SpotifyCanvasClient.setClusterUpdateListener { trackId ->
             accountScope.launch {
                 val snapshot = context.player.state.value
-                if (queueSyncEnabled() && snapshot.track.legacy().id.substringAfterLast(':') == trackId) {
+                val legacy = snapshot.track.legacy()
+                val directId = legacy.id.substringAfterLast(':')
+                val cachedId = SpotifyCanvasClient.cachedTrackUriFor(legacy)?.substringAfterLast(':')
+                if (queueSyncEnabled() && (directId == trackId || cachedId == trackId)) {
                     synchronizeQueue(snapshot, refresh = false)
                 }
             }
         }
         accountScope.launch {
+            var lastTrackChangeAtMs = 0L
             combine(context.player.state, context.settings.values) { playback, settings ->
                 Triple(playback.track.id, playback.playbackInstanceId, settings["queueSyncEnabled"]?.jsonPrimitive?.booleanOrNull == true)
             }.distinctUntilChanged().collectLatest { (_, _, enabled) ->
                 if (enabled) {
+                    val now = System.currentTimeMillis()
+                    val rapidSkip = lastTrackChangeAtMs > 0L && now - lastTrackChangeAtMs < 1_500L
+                    lastTrackChangeAtMs = now
+                    if (rapidSkip) delay(400L)
+                    var misses = 0
                     while (currentCookie() === cookie) {
-                        synchronizeQueue(context.player.state.value, refresh = true)
-                        delay(20_000)
+                        val synced = synchronizeQueue(context.player.state.value, refresh = true)
+                        if (synced) {
+                            misses = 0
+                            delay(15_000)
+                        } else {
+                            misses++
+                            delay(if (misses <= 3) 3_000 else 15_000)
+                        }
                     }
                 }
             }
@@ -194,7 +209,14 @@ internal class SpotifyPlaybackHistory(
             }, onSpotifyAutoplayQueueReady = { metadata ->
                 scope.launch {
                     val value = context.player.state.value
-                    if (value.track.legacy().id == metadata.id) synchronizeQueue(value)
+                    if (value.track.legacy().id == metadata.id) {
+                        synchronizeQueue(value, refresh = false)
+                        delay(1_500)
+                        val latest = context.player.state.value
+                        if (latest.track.legacy().id == metadata.id) {
+                            synchronizeQueue(latest, refresh = true)
+                        }
+                    }
                 }
             }).also { manager = it }
         observer =
@@ -227,11 +249,11 @@ internal class SpotifyPlaybackHistory(
     private suspend fun synchronizeQueue(
         snapshot: PlaybackState,
         refresh: Boolean = true,
-    ) = queueMutex.withLock {
-        val player = context.player as? UpcomingQueuePlayer ?: return@withLock
+    ): Boolean = queueMutex.withLock {
+        val player = context.player as? UpcomingQueuePlayer ?: return@withLock false
         if ("replaceUpcomingQueue" !in player.capabilities || !queueSyncEnabled() || snapshot.track.id.isBlank() ||
             !canImportSpotifyQueue(snapshot, importedQueue)
-        ) return@withLock
+        ) return@withLock false
         val tracks =
             try {
                 SpotifyCanvasClient.resolveWebPlayerQueue(snapshot.track.legacy(), cookie, refresh = refresh)
@@ -239,19 +261,20 @@ internal class SpotifyPlaybackHistory(
                 throw error
             } catch (error: Exception) {
                 null
-            } ?: return@withLock
+            } ?: return@withLock false
         val value = context.player.state.value
         if (!queueSyncEnabled() || value.playbackInstanceId != snapshot.playbackInstanceId ||
             value.track.id != snapshot.track.id || value.currentIndex != snapshot.currentIndex ||
             !canImportSpotifyQueue(value, importedQueue)
-        ) return@withLock
-        val current = value.currentIndex ?: return@withLock
+        ) return@withLock false
+        val current = value.currentIndex ?: return@withLock false
         val upcoming = tracks.map { it.track().owned() }
         val ids = upcoming.map(Track::id)
         if (value.queue.drop(current + 1).map(Track::id) != ids) {
             player.replaceUpcomingQueue(upcoming)
             importedQueue = value.queue.take(current + 1).map(Track::id) + ids
         }
+        true
     }
 
     private fun queueSyncEnabled(): Boolean =

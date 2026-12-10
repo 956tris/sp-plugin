@@ -17,6 +17,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -44,6 +45,8 @@ import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.Cookie
 import okhttp3.FormBody
 import okhttp3.HttpUrl
@@ -57,6 +60,7 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.math.BigInteger
 import java.net.URLDecoder
 import java.net.URLEncoder
@@ -71,6 +75,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlin.math.abs
 
 data class SpotifyCanvasMedia(
@@ -99,6 +105,9 @@ data class SpotifyArtistOverview(
     val biography: String? = null,
     val discoveredOn: List<PlaylistItem> = emptyList(),
     val featuringPlaylists: List<PlaylistItem> = emptyList(),
+    val name: String? = null,
+    val thumbnail: String? = null,
+    val topTracks: List<SongItem> = emptyList(),
 )
 
 data class SpotifyConcert(
@@ -287,8 +296,14 @@ object SpotifyCanvasClient {
     private const val WEB_TOKEN_URL = "https://open.spotify.com/api/token"
     private const val CLIENT_TOKEN_URL = "https://clienttoken.spotify.com/v1/clienttoken"
     private const val CLIENT_TOKEN_APP_VERSION = "1.2.66.447.g86d422d1"
+    private const val NUANCE_RAW_GIST_URL = "https://gist.githubusercontent.com/raw/22ed9c6ba463899e933427f7de1f0eef/nuances.json"
     private const val NUANCE_GIST_URL = "https://api.github.com/gists/22ed9c6ba463899e933427f7de1f0eef"
+    private val FALLBACK_NUANCE = SpotifyNuance(
+        secret = "GM3TMMJTGYZTQNZVGM4DINJZHA4TGOBYGMZTCMRTGEYDSMJRHE4TEOBUG4YTCMRUGQ4DQOJUGQYTAMRRGA2TCMJSHE3TCMBY",
+        version = 61,
+    )
     private const val NUANCE_CACHE_TTL_MS = 60 * 60 * 1000L
+    private const val SERVER_TIME_CACHE_TTL_MS = 30 * 60 * 1000L
     private const val WEB_REFERER = "https://open.spotify.com/"
     private const val WEB_ORIGIN = "https://open.spotify.com"
     private const val SPOTIFY_WEBGATE_URL = "https://spclient.wg.spotify.com/"
@@ -311,7 +326,7 @@ object SpotifyCanvasClient {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
     private const val CACHE_TTL_MS = 6 * 60 * 60 * 1000L
     private const val CANVAS_MISS_CACHE_TTL_MS = 5 * 60 * 1000L
-    private const val PAGE_CACHE_TTL_MS = 90_000L
+    private const val PAGE_CACHE_TTL_MS = 5 * 60 * 1000L
     private const val GRAPH_HASH_CACHE_TTL_MS = 24 * 60 * 60 * 1000L
     private const val PLAYLIST_TRACK_PAGE_SIZE = 50
     private const val ALBUM_TRACK_PAGE_SIZE = 50
@@ -320,17 +335,41 @@ object SpotifyCanvasClient {
     private const val LIKED_TRACKS_OPEN_LIMIT = 1_000
     private const val SPOTIFY_HOME_SECTION_LIMIT = 10
     private const val SPOTIFY_HOME_GRAPHQL_SECTION_LIMIT = 20
+    private const val SPOTIFY_HOME_NEW_GRAPHQL_HASH =
+        "b15801631eddd11480e2ffff75f2e7e68678c3f2fa4e9893829ee6b7dff1ff0b"
     private const val SPOTIFY_HOME_GRAPHQL_HASH =
         "d62af2714f2623c923cc9eeca4b9545b4363abaa9188a9e94e2b63b823419a2c"
     private const val GRAPH_PLAYLIST_PAGE_SIZE = 100
     private const val SPOTIFY_FETCH_PLAYLIST_METADATA_HASH =
-        "a65e12194ed5fc443a1cdebed5fabe33ca5b07b987185d63c72483867ad13cb4"
+        "9d10e82a075b6d371a5a8161fc8b1b802ca55971d52bb79d127a0251a432c57e"
     private const val SPOTIFY_DECORATE_CONTEXT_TRACKS_HASH =
         "383de00240775c39a6afe0b1055dc562b2a3930894201f9762f3fc32a74971c7"
+    private const val SPOTIFY_GET_ALBUM_HASH =
+        "0b6ce3511e1b02e4a40fa95440f992acbe85080eb308af9194322d708fc1914f"
     private const val SPOTIFY_GET_ALBUM_NAME_AND_TRACKS_HASH =
         "8628ad33de3267d7bef516c76a746979a5f98891a2c9eaff3dfec828abdcd983"
     private const val SPOTIFY_GET_ARTIST_NAME_AND_TRACKS_HASH =
         "0adaf1a1a8a94c7ed095639c4d9456d2b1cfac16ac511d5dd2b01b6dd89f748a"
+    private val DEFAULT_GRAPHQL_HASHES =
+        mapOf(
+            "profileAttributes" to "08ffb4730af3746e04a8301396f20875dbbce10c75243803091a9274eacc8ac0",
+            "home" to SPOTIFY_HOME_NEW_GRAPHQL_HASH,
+            "libraryV3" to "83c39c86ce0bd2f045ba068154ef1bf7a75483951fa1c7f1bf28a77b9540f38c",
+            "fetchLibraryTracks" to "087278b20b743578a6262c2b0b4bcd20d879c503cc359a2285baf083ef944240",
+            "searchDesktop" to "dd4baf2c2759133c5422531bda654eadd8363589991778e0496abb8b9d9a40bc",
+            "queryArtistOverview" to "eafb1620d783ece118e72fbfede2b0064483e029d3c1aafafa1c2de0e25a89e7",
+            "getAlbum" to SPOTIFY_GET_ALBUM_HASH,
+            "getAlbumNameAndTracks" to SPOTIFY_GET_ALBUM_NAME_AND_TRACKS_HASH,
+            "fetchPlaylist" to SPOTIFY_FETCH_PLAYLIST_METADATA_HASH,
+            "fetchPlaylistMetadata" to SPOTIFY_FETCH_PLAYLIST_METADATA_HASH,
+            "decorateContextTracks" to SPOTIFY_DECORATE_CONTEXT_TRACKS_HASH,
+            "addToLibrary" to "896ebcb47815681340860d121cb5d494e157e2a78d3950385cd54e0393c67148",
+            "canvas" to "575138ab27cd5c1b3e54da54d0a7cc8d85485402de26340c2145f0f6bb5e7a9f",
+            "getArtistNameAndTracks" to SPOTIFY_GET_ARTIST_NAME_AND_TRACKS_HASH,
+            "getTrack" to "e7b1bf4e95cb3d733d48b442f93006e9712fd504e8b88d7a82e6e3bac9306a6b",
+            "recents" to "94be830be40f0f3759ef83a4ea6e4dd1bef1f6108f7502c11ee1fa7fb1bb1658",
+            "fetchEntitiesForRecentlyPlayed" to "cf5d2e94ffd82788470788ae1f6090cc3e9e774fb8fd383580634c6e6f50f7be",
+        )
     private const val LIBRARY_ITEM_PAGE_SIZE = 50
     private const val LIBRARY_ITEM_SAFETY_LIMIT = 1_000
     private const val WEB_PLAYER_URL = "https://open.spotify.com/"
@@ -431,18 +470,37 @@ object SpotifyCanvasClient {
     @Volatile
     private var listeningHistoryFailureReporter: ((String) -> Unit)? = null
     private var cachedNuance: SpotifyNuance? = null
+    @Volatile private var serverTimeOffsetSec: Long? = null
+    @Volatile private var serverTimeFetchedAtMs = 0L
+    @Volatile private var restBackoffUntilMs = 0L
+    @Volatile private var cachedEndpoints: SpotifyListeningHistoryEndpoints? = null
+    @Volatile private var cachedEndpointsAtMs = 0L
     private val graphHashMutex = Mutex()
     private val graphHashCache = ConcurrentHashMap<String, CachedString>()
     private val homePageCache = ConcurrentHashMap<String, CachedValue<HomePage>>()
     private val libraryPageCache = ConcurrentHashMap<String, CachedValue<HomePage>>()
+    private val libraryLoadMutex = Mutex()
     private val externalPlaylistCache = ConcurrentHashMap<String, CachedValue<ExternalPlaylistPage>>()
     private val recommendationCache = ConcurrentHashMap<String, CachedValue<List<SongItem>>>()
     private val webPlayerAutoplayQueueCache = ConcurrentHashMap<String, CachedValue<List<CachedSpotifyAutoplayTrack>>>()
     private val spotifyUpcomingQueueCache = ConcurrentHashMap<String, CachedValue<List<CachedSpotifyAutoplayTrack>>>()
     private val spotifyQueueMetadata = ConcurrentHashMap<String, SongItem>()
     @Volatile private var spotifyQueueWebgate: String? = null
+    @Volatile private var activeConnectDeviceId: String? = null
+    @Volatile private var activeConnectDeviceAtMs: Long = 0L
     private val webPlayerAutoplayQueueRefreshMutex = Mutex()
     private val artistPageMetadataCache = ConcurrentHashMap<String, CachedValue<SpotifyArtistPageMetadata>>()
+    private val artistOverviewCache = ConcurrentHashMap<String, CachedValue<SpotifyArtistOverview>>()
+    private val newReleasesCache = ConcurrentHashMap<String, CachedValue<List<SpotifyNewRelease>>>()
+
+    private fun isRestBackedOff(): Boolean = System.currentTimeMillis() < restBackoffUntilMs
+
+    private fun recordRestBackoff(retryAfterHeader: String? = null) {
+        val retryAfterSec = retryAfterHeader?.trim()?.toLongOrNull()
+        val delayMs = if (retryAfterSec != null && retryAfterSec > 0L) (retryAfterSec * 1000L).coerceAtMost(120_000L) else 60_000L
+        val until = System.currentTimeMillis() + delayMs
+        if (until > restBackoffUntilMs) restBackoffUntilMs = until
+    }
 
     fun setListeningHistoryFailureReporter(reporter: ((String) -> Unit)?) {
         listeningHistoryFailureReporter = reporter
@@ -476,10 +534,11 @@ object SpotifyCanvasClient {
         artist: String,
         durationSec: Int,
         cookie: String,
+        directTrackId: String? = null,
     ): SpotifyLyricsResult? {
         val normalizedCookie = normalizeSpotifyCookieInput(cookie) ?: return null
         return runCatching {
-            resolveLyricsInternal(title, artist, durationSec, normalizedCookie)
+            resolveLyricsInternal(title, artist, durationSec, normalizedCookie, directTrackId)
         }.onFailure { error ->
             Timber.w(error, "Spotify lyrics resolution failed for %s - %s", title, artist)
         }.getOrNull()
@@ -490,24 +549,29 @@ object SpotifyCanvasClient {
         artist: String,
         durationSec: Int,
         normalizedCookie: String,
+        directTrackId: String? = null,
     ): SpotifyLyricsResult? {
-        val expectation =
-            Expectation(
-                title = title,
-                artists = listOf(artist),
-                album = null,
-                durationMs = durationSec.takeIf { it > 0 }?.times(1000L),
-                isrc = null,
-            )
-        val candidates = resolveTrackCandidates(expectation, normalizedCookie)
-        val best =
-            candidates
-                .map { it to scoreTrack(it, expectation) }
-                .maxByOrNull { it.second }
-                ?: return null
-        if (best.second < 55) return null
-        val trackUri = best.first.uri ?: return null
-        val trackId = spotifyEntityId(trackUri, "track") ?: return null
+        val trackId =
+            directTrackId?.let { spotifyEntityId(it, "track") }
+                ?: run {
+                    val expectation =
+                        Expectation(
+                            title = title,
+                            artists = listOf(artist),
+                            album = null,
+                            durationMs = durationSec.takeIf { it > 0 }?.times(1000L),
+                            isrc = null,
+                        )
+                    val candidates = resolveTrackCandidates(expectation, normalizedCookie)
+                    val best =
+                        candidates
+                            .map { it to scoreTrack(it, expectation) }
+                            .maxByOrNull { it.second }
+                            ?: return null
+                    if (best.second < 55) return null
+                    val trackUri = best.first.uri ?: return null
+                    spotifyEntityId(trackUri, "track") ?: return null
+                }
 
         val root = fetchColorLyrics(trackId, normalizedCookie) ?: return null
         val lyricsObj = root.obj("lyrics") ?: return null
@@ -615,7 +679,7 @@ object SpotifyCanvasClient {
                         put("includeArtistHasConcertsField", false)
                     },
                 cookie = normalizedCookie,
-                tokenProvider = ::ensureToken,
+                tokenProvider = ::ensureWebToken,
             )
 
         return SearchSummaryPage(
@@ -798,12 +862,19 @@ object SpotifyCanvasClient {
         }
         cachedNuance = null
         cachedNuanceFetchedAtMs = 0L
+        serverTimeOffsetSec = null
+        serverTimeFetchedAtMs = 0L
+        restBackoffUntilMs = 0L
+        cachedEndpoints = null
+        cachedEndpointsAtMs = 0L
         listeningHistoryBlockedUntilMs = 0
         listeningHistorySessions.clear()
         webPlayerAutoplayQueueCache.clear()
         spotifyUpcomingQueueCache.clear()
         spotifyQueueMetadata.clear()
         spotifyQueueWebgate = null
+        activeConnectDeviceId = null
+        activeConnectDeviceAtMs = 0L
         homePageCache.clear()
         libraryPageCache.clear()
         externalPlaylistCache.clear()
@@ -813,6 +884,8 @@ object SpotifyCanvasClient {
         canvasUrlCache.clear()
         audioFeaturesCache.clear()
         artistPageMetadataCache.clear()
+        artistOverviewCache.clear()
+        newReleasesCache.clear()
     }
 
     suspend fun stopWebPlayerHistory() {
@@ -822,6 +895,16 @@ object SpotifyCanvasClient {
         spotifyUpcomingQueueCache.clear()
         spotifyQueueMetadata.clear()
         spotifyQueueWebgate = null
+        activeConnectDeviceId = null
+        activeConnectDeviceAtMs = 0L
+        cachedEndpoints = null
+        cachedEndpointsAtMs = 0L
+    }
+
+    internal fun cachedTrackUriFor(mediaMetadata: MediaMetadata): String? {
+        mediaMetadata.id.spotifyTrackUri()?.let { return it }
+        val expectation = buildExpectation(mediaMetadata) ?: return null
+        return trackUriCache[expectation.key]?.value?.ifBlank { null }
     }
 
     suspend fun resolveWebPlayerQueue(
@@ -833,7 +916,7 @@ object SpotifyCanvasClient {
         val normalized = normalizeSpotifyCookieInput(cookie) ?: return null
         val uri = resolveTrackUriForHistory(metadata, normalized) ?: return null
         val id = uri.spotifyTrackId() ?: return null
-        if (refresh) {
+        if (refresh && !isListeningHistoryBackedOff()) {
             val matched = webPlayerAutoplayQueueRefreshMutex.withLock {
                 val webgate = listeningHistoryDevice?.webgateUrl ?: spotifyQueueWebgate
                     ?: withContext(Dispatchers.IO) { fetchListeningHistoryEndpoints().webgateUrl }
@@ -841,19 +924,30 @@ object SpotifyCanvasClient {
                 val token = ensureWebToken(normalized)
                 val cluster = readSpotifyConnectCluster(normalized, token, webgate)
                 val currentTrackId = cluster?.obj("player_state")?.obj("track")?.spotifyStateMachineTrackId()
+                val propagatingStateMachine =
+                    webPlayerAutoplayQueueCache[id]?.takeIf {
+                        System.currentTimeMillis() - it.cachedAt < 6_000L &&
+                            listeningHistorySessions.values.any { s ->
+                                s.trackUri == uri && System.currentTimeMillis() - s.createdAtMs < 6_000L
+                            }
+                    }
                 if (currentTrackId != null && currentTrackId != id) {
+                    if (propagatingStateMachine != null) return@withLock true
                     spotifyUpcomingQueueCache.remove(id)
                     return@withLock false
                 }
                 if (cluster != null && cacheSpotifyConnectClusterQueue(cluster, id)) return@withLock true
-                val fullQueue = readSpotifyPlayer("/queue", normalized)
-                if (fullQueue != null && cacheSpotifyWebApiQueue(fullQueue, id)) return@withLock true
+                if (!isRestBackedOff()) {
+                    val fullQueue = readSpotifyPlayer("/queue", normalized)
+                    if (fullQueue != null && cacheSpotifyWebApiQueue(fullQueue, id)) return@withLock true
+                }
+                if (propagatingStateMachine != null) return@withLock true
                 spotifyUpcomingQueueCache.remove(id)
                 false
             }
             if (!matched) return null
         }
-        val cached = spotifyUpcomingQueueCache[id] ?: return null
+        val cached = spotifyUpcomingQueueCache[id] ?: webPlayerAutoplayQueueCache[id] ?: return null
         if (System.currentTimeMillis() - cached.cachedAt >= SPOTIFY_WEB_PLAYER_QUEUE_CACHE_TTL_MS) return null
         if (cached.value.size > limit.coerceIn(1, 1000)) return null
         val tracks = hydrateSpotifyQueue(cached.value, normalized, spotifyQueueWebgate ?: listeningHistoryDevice?.webgateUrl)
@@ -913,7 +1007,7 @@ object SpotifyCanvasClient {
         val commandQueue: SpotifyDealerCommandQueue,
     )
 
-    private class SpotifyDealerCommandQueue {
+    internal class SpotifyDealerCommandQueue {
         private val pendingCommands = ArrayDeque<JsonObject>()
         private var waitingForCommand: CompletableDeferred<JsonObject?>? = null
 
@@ -931,12 +1025,27 @@ object SpotifyCanvasClient {
         }
 
         @Synchronized
+        fun drain() {
+            pendingCommands.clear()
+        }
+
+        @Synchronized
+        fun cancelWaiter(waiter: CompletableDeferred<JsonObject?>) {
+            if (waitingForCommand === waiter) {
+                waitingForCommand = null
+            }
+        }
+
+        @Synchronized
         fun offer(command: JsonObject) {
             if (closed) return
             val waiter = waitingForCommand
             if (waiter != null) {
                 waitingForCommand = null
-                if (waiter.complete(command)) return
+                if (!waiter.isCancelled && waiter.complete(command)) return
+            }
+            while (pendingCommands.size >= 32) {
+                pendingCommands.removeFirst()
             }
             pendingCommands.addLast(command)
         }
@@ -1051,6 +1160,7 @@ object SpotifyCanvasClient {
         trackIsrcCache[trackId]
             ?.takeIf { now - it.cachedAt < CACHE_TTL_MS }
             ?.let { return it.value.ifBlank { null } }
+        if (isRestBackedOff()) return null
 
         val isrc =
             runCatching {
@@ -1112,6 +1222,9 @@ object SpotifyCanvasClient {
                     putJsonArray("libraryItemUris") {
                         add(trackUri)
                     }
+                    if (liked) {
+                        put("interactionId", JsonNull)
+                    }
                 }
             val gqlSuccess =
                 runCatching {
@@ -1120,6 +1233,7 @@ object SpotifyCanvasClient {
                             operation = operation,
                             variables = variables,
                             cookie = normalizedCookie,
+                            tokenProvider = ::ensureWebToken,
                         )
                     val errors = result["errors"]?.jsonArray
                     if (!errors.isNullOrEmpty()) {
@@ -1130,7 +1244,11 @@ object SpotifyCanvasClient {
                     Timber.w(error, "Spotify GraphQL %s failed for %s", operation, trackUri)
                 }.getOrDefault(false)
 
-            if (gqlSuccess) return@withContext true
+            if (gqlSuccess) {
+                libraryPageCache.remove(spotifyCacheKey(normalizedCookie, "library"))
+                externalPlaylistCache.remove(spotifyCacheKey(normalizedCookie, "playlist", "collection:tracks"))
+                return@withContext true
+            }
 
             val trackId = trackUriOrId.spotifyTrackId() ?: return@withContext false
             val webToken =
@@ -1520,6 +1638,7 @@ object SpotifyCanvasClient {
         val webToken =
             runCatching { ensureWebToken(normalizedCookie) }
                 .onFailure { error ->
+                    if (error is CancellationException) throw error
                     Timber.w(error, "Spotify web token refresh failed for history reporting")
                     notifyListeningHistoryFailure(
                         compactListeningHistoryFailure(
@@ -1556,7 +1675,7 @@ object SpotifyCanvasClient {
                 .build()
 
         return runCatching {
-            client.newCall(request).execute().use { response ->
+            client.executeCancellable(request).use { response ->
                 val success = response.isSuccessful
                 if (success) {
                     Timber.i(
@@ -1582,6 +1701,7 @@ object SpotifyCanvasClient {
                 success
             }
         }.onFailure { error ->
+            if (error is CancellationException) throw error
             Timber.e(error, "Spotify listening history %s batch request failed", operation)
             notifyListeningHistoryFailure(
                 compactListeningHistoryFailure(error.message ?: error::class.java.simpleName.orEmpty()),
@@ -1598,6 +1718,7 @@ object SpotifyCanvasClient {
         val webToken =
             runCatching { ensureWebToken(normalizedCookie) }
                 .onFailure { error ->
+                    if (error is CancellationException) throw error
                     Timber.w(error, "Spotify web token refresh failed for history finalization")
                     notifyListeningHistoryFailure(
                         compactListeningHistoryFailure(
@@ -1634,7 +1755,7 @@ object SpotifyCanvasClient {
                 .build()
 
         return runCatching {
-            client.newCall(request).execute().use { response ->
+            client.executeCancellable(request).use { response ->
                 val success = response.isSuccessful
                 if (success) {
                     Timber.i(
@@ -1665,6 +1786,7 @@ object SpotifyCanvasClient {
                 success
             }
         }.onFailure { error ->
+            if (error is CancellationException) throw error
             Timber.e(error, "Spotify listening history finalization request failed")
             notifyListeningHistoryFailure(
                 compactListeningHistoryFailure(error.message ?: error::class.java.simpleName.orEmpty()),
@@ -1691,6 +1813,7 @@ object SpotifyCanvasClient {
             webToken
                 ?: runCatching { ensureWebToken(normalizedCookie) }
                     .onFailure { error ->
+                        if (error is CancellationException) throw error
                         Timber.w(error, "Spotify web token refresh failed for history state")
                         notifyListeningHistoryFailure(
                             compactListeningHistoryFailure(
@@ -1753,23 +1876,15 @@ object SpotifyCanvasClient {
                 .build()
 
         return runCatching {
-            client.newCall(request).execute().use { response ->
+            client.executeCancellable(request).use { response ->
                 val body = response.body.string()
                 val success = response.isSuccessful
                 if (success) {
                     updateListeningHistorySessionState(session, body)
-                    cacheSpotifyConnectClusterQueueFromEndpoint(
-                        normalizedCookie = normalizedCookie,
-                        webToken = resolvedWebToken,
-                        webgateUrl = resolvedDevice.webgateUrl,
-                        expectedCurrentTrackId = trackId,
-                        attempts =
-                            if (debugSource == "before_track_load" || debugSource == "started_playing") {
-                                3
-                            } else {
-                                1
-                            },
-                    )
+                    if (debugSource == "started_playing") {
+                        activeConnectDeviceId = resolvedDevice.deviceId
+                        activeConnectDeviceAtMs = System.currentTimeMillis()
+                    }
                     Timber.i(
                         "Spotify listening history %s state accepted for %s",
                         operation,
@@ -1786,7 +1901,7 @@ object SpotifyCanvasClient {
                             )
                             return@use true
                         }
-                    } else if (response.code in listOf(400, 401, 403, 404, 409)) {
+                    } else if (response.code in listOf(400, 401, 403, 404) || (response.code == 409 && operation != "finalize")) {
                         clearListeningHistoryDevice(resolvedDevice)
                     }
                     val detail = compactListeningHistoryFailure("state HTTP ${response.code}: $body")
@@ -1801,6 +1916,7 @@ object SpotifyCanvasClient {
                 success
             }
         }.onFailure { error ->
+            if (error is CancellationException) throw error
             Timber.e(error, "Spotify listening history %s state request failed", operation)
             clearListeningHistoryDevice(resolvedDevice)
             notifyListeningHistoryFailure(
@@ -1868,11 +1984,21 @@ object SpotifyCanvasClient {
         playbackContextUri: String? = null,
         device: SpotifyListeningHistoryDevice,
     ): SpotifyListeningHistoryPlaybackState? = device.commandMutex.withLock {
-        val cluster = readSpotifyConnectCluster(normalizedCookie, webToken, device.webgateUrl) ?: return@withLock null
-        val state = cluster.obj("player_state")
-        if (cluster.string("active_device_id") != device.deviceId &&
-            isSpotifyPlaylistContext(state?.string("context_uri") ?: state?.obj("context")?.string("uri"))
-        ) return@withLock null
+        val deviceActiveRecently =
+            activeConnectDeviceId == device.deviceId &&
+                System.currentTimeMillis() - activeConnectDeviceAtMs < 5_000L
+        if (!deviceActiveRecently) {
+            val cluster = readSpotifyConnectCluster(normalizedCookie, webToken, device.webgateUrl) ?: return@withLock null
+            val activeId = cluster.string("active_device_id")
+            if (activeId != null) {
+                activeConnectDeviceId = activeId
+                activeConnectDeviceAtMs = System.currentTimeMillis()
+            }
+            val state = cluster.obj("player_state")
+            if (activeId != device.deviceId &&
+                isSpotifyPlaylistContext(state?.string("context_uri") ?: state?.obj("context")?.string("uri"))
+            ) return@withLock null
+        }
 
         val trackId = trackUri.spotifyTrackId()
         val stationUri = trackId?.let { "spotify:station:track:$it" }
@@ -1913,7 +2039,11 @@ object SpotifyCanvasClient {
                 device = device,
                 notifyFailures = last,
                 clearDeviceOnClientError = last,
-            )?.let { return@withLock it }
+            )?.let { playbackState ->
+                activeConnectDeviceId = device.deviceId
+                activeConnectDeviceAtMs = System.currentTimeMillis()
+                return@withLock playbackState
+            }
         }
 
         null
@@ -1947,7 +2077,7 @@ object SpotifyCanvasClient {
                         .get()
                         .build()
 
-                client.newCall(request).execute().use { response ->
+                client.executeCancellable(request).use { response ->
                     if (!response.isSuccessful) return@use null
                     val root = json.parseToJsonElement(response.body.string()).jsonObject
                     root
@@ -1960,6 +2090,7 @@ object SpotifyCanvasClient {
                         ?: root.string("uri")?.spotifyPlaylistUri()
                 }
             }.onFailure { error ->
+                if (error is CancellationException) throw error
                 Timber.w(error, "Spotify playlist-format resolve failed for %s", contextUri)
             }.getOrNull()
         }
@@ -1973,6 +2104,7 @@ object SpotifyCanvasClient {
         notifyFailures: Boolean,
         clearDeviceOnClientError: Boolean,
     ): SpotifyListeningHistoryPlaybackState? {
+        device.commandQueue.drain()
         val commandWait = device.commandQueue.nextCommand()
         val payload =
             buildJsonObject {
@@ -2019,7 +2151,7 @@ object SpotifyCanvasClient {
 
         val commandSent =
             runCatching {
-                client.newCall(request).execute().use { response ->
+                client.executeCancellable(request).use { response ->
                     val body = response.body.string()
                     if (!response.isSuccessful) {
                         if (response.code == 429) {
@@ -2045,6 +2177,10 @@ object SpotifyCanvasClient {
                     }
                 }
             }.onFailure { error ->
+                if (error is CancellationException) {
+                    device.commandQueue.cancelWaiter(commandWait)
+                    throw error
+                }
                 Timber.w(error, "Spotify listening history playback command failed")
                 if (clearDeviceOnClientError) clearListeningHistoryDevice(device)
                 if (notifyFailures) {
@@ -2053,7 +2189,10 @@ object SpotifyCanvasClient {
                     )
                 }
             }.getOrDefault(false)
-        if (!commandSent) return null
+        if (!commandSent) {
+            device.commandQueue.cancelWaiter(commandWait)
+            return null
+        }
 
         return awaitSpotifyPlaybackStateFromDealer(
             device = device,
@@ -2075,23 +2214,27 @@ object SpotifyCanvasClient {
         var ignoredReason: String? = null
         var ignoredAd = false
         val playbackState =
-            withTimeoutOrNull(SPOTIFY_HISTORY_DEALER_TIMEOUT_MS) {
-                while (true) {
-                    val command = nextCommandWait.await() ?: return@withTimeoutOrNull null
-                    val parsed =
-                        spotifyPlaybackStateFromDealerCommand(
-                            command = command,
-                            expectedTrackId = expectedTrackId,
-                        )
-                    parsed.playbackState?.let { return@withTimeoutOrNull it }
-                    parsed.ignoredReason?.let { reason ->
-                        ignoredReason = reason
-                        ignoredAd = ignoredAd || parsed.ignoredAd
-                        Timber.i("Ignoring Spotify listening history state for %s: %s", contextUri, reason)
+            try {
+                withTimeoutOrNull(SPOTIFY_HISTORY_DEALER_TIMEOUT_MS) {
+                    while (true) {
+                        val command = nextCommandWait.await() ?: return@withTimeoutOrNull null
+                        val parsed =
+                            spotifyPlaybackStateFromDealerCommand(
+                                command = command,
+                                expectedTrackId = expectedTrackId,
+                            )
+                        parsed.playbackState?.let { return@withTimeoutOrNull it }
+                        parsed.ignoredReason?.let { reason ->
+                            ignoredReason = reason
+                            ignoredAd = ignoredAd || parsed.ignoredAd
+                            Timber.i("Ignoring Spotify listening history state for %s: %s", contextUri, reason)
+                        }
+                        nextCommandWait = device.commandQueue.nextCommand()
                     }
-                    nextCommandWait = device.commandQueue.nextCommand()
+                    null
                 }
-                null
+            } finally {
+                device.commandQueue.cancelWaiter(nextCommandWait)
             }
         if (playbackState != null) return playbackState
 
@@ -2117,6 +2260,8 @@ object SpotifyCanvasClient {
     }
 
     private fun fetchListeningHistoryEndpoints(): SpotifyListeningHistoryEndpoints {
+        val now = System.currentTimeMillis()
+        cachedEndpoints?.takeIf { now - cachedEndpointsAtMs < 15 * 60 * 1000L }?.let { return it }
         val request =
             Request
                 .Builder()
@@ -2144,7 +2289,10 @@ object SpotifyCanvasClient {
             return SpotifyListeningHistoryEndpoints(
                 dealerUrl = "wss://${dealerHost.removeSuffix(":443")}",
                 webgateUrl = "https://${webgateHost.removeSuffix(":443")}",
-            )
+            ).also {
+                cachedEndpoints = it
+                cachedEndpointsAtMs = now
+            }
         }
     }
 
@@ -2174,6 +2322,10 @@ object SpotifyCanvasClient {
                     if (message.string("type") != "message") return
                     parseSpotifyDealerPlaybackCommand(message)?.let(commandQueue::offer)
                     parseSpotifyDealerConnectCluster(message)?.let { cluster ->
+                        cluster.string("active_device_id")?.let {
+                            activeConnectDeviceId = it
+                            activeConnectDeviceAtMs = System.currentTimeMillis()
+                        }
                         if (cacheSpotifyConnectClusterQueue(cluster)) {
                             cluster.obj("player_state")?.obj("track")?.spotifyStateMachineTrackId()?.let { trackId ->
                                 clusterUpdateListener?.invoke(trackId)
@@ -2298,7 +2450,7 @@ object SpotifyCanvasClient {
                 .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
                 .build()
 
-        client.newCall(request).execute().use { response ->
+        client.executeCancellable(request).use { response ->
             val body = response.body.string()
             if (!response.isSuccessful) {
                 dealerConnection.webSocket.close(1000, "history-device-rejected")
@@ -2370,7 +2522,7 @@ object SpotifyCanvasClient {
                 .build()
 
         return runCatching {
-            client.newCall(request).execute().use { response ->
+            client.executeCancellable(request).use { response ->
                 val body = response.body.string()
                 if (!response.isSuccessful) {
                     if (response.code == 429) {
@@ -2386,6 +2538,7 @@ object SpotifyCanvasClient {
                 }
             }
         }.onFailure { error ->
+            if (error is CancellationException) throw error
             Timber.w(error, "Spotify Connect observer registration failed")
         }.getOrNull()
     }
@@ -2630,7 +2783,7 @@ object SpotifyCanvasClient {
                     .build()
 
             runCatching {
-                client.newCall(request).execute().use { response ->
+                client.executeCancellable(request).use { response ->
                     val body = response.body.string()
                     if (!response.isSuccessful) {
                         if (response.code == 429) {
@@ -2666,8 +2819,14 @@ object SpotifyCanvasClient {
 
         val upcoming = playerState.array("next_tracks") ?: return false
         if (upcoming.size > 1000) return false
-        val nextTracks = upcoming.mapNotNull { it.obj?.toCachedSpotifyConnectQueueTrack() }
-        if (nextTracks.size != upcoming.size) return false
+        val filtered =
+            upcoming.filterNot { element ->
+                val uri = element.obj?.string("uri").orEmpty()
+                uri.startsWith("spotify:delimiter", ignoreCase = true) ||
+                    uri.startsWith("spotify:meta:", ignoreCase = true)
+            }
+        val nextTracks = filtered.mapNotNull { it.obj?.toCachedSpotifyConnectQueueTrack() }
+        if (nextTracks.size != filtered.size) return false
 
         val now = System.currentTimeMillis()
         val queue = spotifyUpcomingQueueCache.compute(currentTrackId) { _, previous ->
@@ -2781,6 +2940,24 @@ object SpotifyCanvasClient {
         spotifyAnyArtists()
             .takeIf { it.isNotEmpty() }
             ?.let { return it }
+
+        val indexedArtists =
+            buildList {
+                val primaryName =
+                    string("artist_name")
+                        ?: string("artistName")
+                val primaryUri = string("artist_uri") ?: string("artistUri")
+                if (!primaryName.isNullOrBlank()) {
+                    add(Artist(name = primaryName.trim(), id = primaryUri?.takeIf { it.isNotBlank() }))
+                }
+                for (i in 1 until 20) {
+                    val extraName = string("artist_name:$i") ?: break
+                    if (extraName.isNotBlank()) {
+                        add(Artist(name = extraName.trim(), id = string("artist_uri:$i")?.takeIf { it.isNotBlank() }))
+                    }
+                }
+            }
+        if (indexedArtists.size > 1) return indexedArtists
 
         val artistUri =
             string("artist_uri")
@@ -3585,32 +3762,42 @@ object SpotifyCanvasClient {
                         track.song.thumbnail.isBlank() ||
                         track.song.artists.isEmpty()
                 }.map { it.trackId }.distinct()
-        val internalTracks =
-            if (webgate == null || incompleteTrackIds.isEmpty()) emptyMap()
-            else {
+        val resolvedById = linkedMapOf<String, SongItem>()
+        if (incompleteTrackIds.isNotEmpty()) {
+            val missingAfterCache = mutableListOf<String>()
+            incompleteTrackIds.forEach { id ->
+                val cachedSong = spotifyQueueMetadata[id]
+                if (cachedSong != null) resolvedById[id] = cachedSong else missingAfterCache += id
+            }
+            if (missingAfterCache.isNotEmpty() && normalizedCookie.isNotBlank()) {
+                val batchHydrated =
+                    runCatching {
+                        hydrateSpotifyTrackIds(missingAfterCache, normalizedCookie, ::ensureWebToken)
+                    }.onFailure { error ->
+                        Timber.w(error, "Spotify Web Player queue batch hydration failed")
+                    }.getOrDefault(emptyMap())
+                batchHydrated.forEach { (id, song) ->
+                    resolvedById[id] = song
+                    if (spotifyQueueMetadata.size >= 1000) spotifyQueueMetadata.clear()
+                    spotifyQueueMetadata[id] = song
+                }
+            }
+            val remaining = missingAfterCache.filterNot { resolvedById.containsKey(it) }
+            if (remaining.isNotEmpty() && webgate != null && normalizedCookie.isNotBlank()) {
                 val token = ensureWebToken(normalizedCookie)
-                incompleteTrackIds.chunked(6).flatMap { batch ->
+                remaining.chunked(6).flatMap { batch ->
                     coroutineScope {
                         batch.map { id -> async { readSpotifyQueueMetadata(id, webgate, token)?.let { id to it } } }
                             .awaitAll().filterNotNull()
                     }
-                }.toMap()
+                }.forEach { (id, song) -> resolvedById[id] = song }
             }
-        val hydrated =
-            if (webgate != null || incompleteTrackIds.isEmpty()) {
-                emptyMap()
-            } else {
-                runCatching {
-                    hydrateSpotifyTrackIds(incompleteTrackIds, normalizedCookie, ::ensureWebToken)
-                }.onFailure { error ->
-                    Timber.w(error, "Spotify Web Player queue hydration failed")
-                }.getOrDefault(emptyMap())
-            }
+        }
 
         return cachedTracks
             .asSequence()
             .mapNotNull { track ->
-                track.song.mergeWithHydratedSpotifyTrack(internalTracks[track.trackId] ?: hydrated[track.trackId])
+                track.song.mergeWithHydratedSpotifyTrack(resolvedById[track.trackId])
             }.toList()
     }
 
@@ -4210,6 +4397,17 @@ object SpotifyCanvasClient {
         limit: Int = 50,
     ): List<SongItem> {
         val normalizedCookie = normalizeSpotifyCookieInput(cookie) ?: return emptyList()
+        val graphResult =
+            runCatching {
+                resolveRecentlyPlayedFromGraphQl(
+                    normalizedCookie = normalizedCookie,
+                    limit = limit,
+                )
+            }.onFailure { error ->
+                Timber.w(error, "Spotify GraphQL listening history failed; trying stream")
+            }.getOrDefault(emptyList())
+        if (graphResult.isNotEmpty()) return graphResult
+
         val streamResult =
             runCatching {
                 resolveRecentlyPlayedFromSpotifyStream(
@@ -4222,6 +4420,67 @@ object SpotifyCanvasClient {
 
         return streamResult.takeIf { it.isNotEmpty() }
             ?: resolveRecentlyPlayed(normalizedCookie, limit)
+    }
+
+    private suspend fun resolveRecentlyPlayedFromGraphQl(
+        normalizedCookie: String,
+        limit: Int,
+    ): List<SongItem> {
+        val cappedLimit = limit.coerceIn(1, 50)
+        val root =
+            postGraphQl<JsonObject>(
+                operation = "recents",
+                variables =
+                    buildJsonObject {
+                        putJsonArray("uris") {
+                            add("spotify:list:recents:page")
+                        }
+                    },
+                cookie = normalizedCookie,
+                tokenProvider = ::ensureWebToken,
+            )
+        val entries =
+            root
+                .obj("data")
+                ?.array("lists")
+                ?.firstOrNull()
+                ?.obj
+                ?.obj("items")
+                ?.array("items")
+                .orEmpty()
+        val trackIds =
+            buildList {
+                val seen = linkedSetOf<String>()
+                for (element in entries) {
+                    val item = element.obj ?: continue
+                    val directUri =
+                        item.obj("entity")?.string("_uri")
+                            ?: item.obj("entity")?.obj("data")?.string("uri")
+                    var trackId = directUri?.spotifyTrackId()
+                    if (trackId == null) {
+                        val b64 =
+                            item
+                                .array("formatListAttributes")
+                                ?.firstOrNull { it.obj?.string("key") == "group_metadata" }
+                                ?.obj
+                                ?.string("value")
+                        if (!b64.isNullOrBlank()) {
+                            val decoded =
+                                runCatching {
+                                    String(Base64.getDecoder().decode(b64), Charsets.UTF_8)
+                                }.getOrNull()
+                            trackId = decoded?.let { SPOTIFY_TRACK_ID_IN_TEXT_REGEX.find(it)?.groupValues?.getOrNull(1) }
+                        }
+                    }
+                    if (trackId != null && seen.add(trackId)) {
+                        add(trackId)
+                        if (size >= cappedLimit) break
+                    }
+                }
+            }
+        if (trackIds.isEmpty()) return emptyList()
+        val hydrated = hydrateSpotifyTrackIds(trackIds, normalizedCookie, ::ensureWebToken)
+        return trackIds.mapNotNull { hydrated[it] }
     }
 
     private suspend fun resolveRecentlyPlayedFromSpotifyStream(
@@ -4355,22 +4614,41 @@ object SpotifyCanvasClient {
 
     private suspend fun resolveHomePageFromSpotubeGraphQl(normalizedCookie: String): HomePage {
         val spTCookie =
-            extractSpotifyCookieValue(normalizedCookie, "sp_t")
-                ?: error("Spotify home requires the sp_t cookie")
+            extractSpotifyCookieValue(normalizedCookie, "sp_t").orEmpty()
+        val timeZone = TimeZone.getDefault().id
         val root =
-            postGraphQl<JsonObject>(
-                operation = "home",
-                variables =
-                    buildJsonObject {
-                        put("timeZone", TimeZone.getDefault().id)
-                        put("sp_t", spTCookie)
-                        put("facet", "")
-                        put("sectionItemsLimit", SPOTIFY_HOME_GRAPHQL_SECTION_LIMIT)
-                    },
-                cookie = normalizedCookie,
-                hashOverride = SPOTIFY_HOME_GRAPHQL_HASH,
-                tokenProvider = ::ensureWebToken,
-            )
+            runCatching {
+                postGraphQl<JsonObject>(
+                    operation = "home",
+                    variables =
+                        buildJsonObject {
+                            put("includeHomeChapterVideoCards", false)
+                            put("homeEndUserIntegration", "INTEGRATION_WEB_PLAYER")
+                            put("timeZone", timeZone)
+                            put("sp_t", spTCookie)
+                            put("facet", "")
+                            put("sectionItemsLimit", SPOTIFY_HOME_GRAPHQL_SECTION_LIMIT)
+                            put("includeEpisodeContentRatingsV2", false)
+                        },
+                    cookie = normalizedCookie,
+                    hashOverride = SPOTIFY_HOME_NEW_GRAPHQL_HASH,
+                    tokenProvider = ::ensureWebToken,
+                )
+            }.getOrElse {
+                postGraphQl<JsonObject>(
+                    operation = "home",
+                    variables =
+                        buildJsonObject {
+                            put("timeZone", timeZone)
+                            put("sp_t", spTCookie)
+                            put("facet", "")
+                            put("sectionItemsLimit", SPOTIFY_HOME_GRAPHQL_SECTION_LIMIT)
+                        },
+                    cookie = normalizedCookie,
+                    hashOverride = SPOTIFY_HOME_GRAPHQL_HASH,
+                    tokenProvider = ::ensureWebToken,
+                )
+            }
         val page = SpotifyHomeFeedParser.parse(root)
         check(page.sections.isNotEmpty()) { "Spotify GraphQL home returned no renderable sections" }
         return page
@@ -4649,102 +4927,170 @@ object SpotifyCanvasClient {
         val cacheKey = spotifyCacheKey(normalizedCookie, "library")
         libraryPageCache.fresh(cacheKey)?.let { return it }
 
-        runCatching {
-            resolveLibraryPageFromGraphQl(normalizedCookie)
-        }.onSuccess { page ->
-            if (page.sections.isNotEmpty()) {
-                libraryPageCache.putFresh(cacheKey, page)
-                return page
+        return libraryLoadMutex.withLock {
+            libraryPageCache.fresh(cacheKey)?.let { return@withLock it }
+
+            runCatching {
+                resolveLibraryPageFromGraphQl(normalizedCookie)
+            }.onSuccess { page ->
+                if (page.sections.isNotEmpty()) {
+                    libraryPageCache.putFresh(cacheKey, page)
+                    return@withLock page
+                }
+            }.onFailure { error ->
+                Timber.w(error, "Spotify internal library failed; retrying public web API")
             }
-        }.onFailure { error ->
-            Timber.w(error, "Spotify internal library failed; retrying public web API")
-        }
 
-        return resolveLibraryPageFromWebApi(normalizedCookie)
-            .also { libraryPageCache.putFresh(cacheKey, it) }
+            resolveLibraryPageFromWebApi(normalizedCookie)
+                .also { libraryPageCache.putFresh(cacheKey, it) }
+        }
     }
 
-    private suspend fun resolveLibraryPageFromGraphQl(normalizedCookie: String): HomePage {
-        val sections = mutableListOf<HomePage.Section>()
-        var likedSongsPlaylist: PlaylistItem? = null
+    suspend fun resolveSavedTracksPage(
+        cookie: String,
+        offset: Int = 0,
+        limit: Int = 100,
+    ): Pair<List<SongItem>, Int?> {
+        val normalizedCookie = normalizeSpotifyCookieInput(cookie) ?: return emptyList<SongItem>() to null
+        val safeOffset = offset.coerceAtLeast(0)
+        val safeLimit = limit.coerceIn(1, 100)
+        val graphResult =
+            runCatching {
+                val root =
+                    postGraphQl<JsonObject>(
+                        operation = "fetchLibraryTracks",
+                        variables =
+                            buildJsonObject {
+                                put("uri", "spotify:collection:tracks")
+                                put("offset", safeOffset)
+                                put("limit", safeLimit)
+                            },
+                        cookie = normalizedCookie,
+                        tokenProvider = ::ensureWebToken,
+                    )
+                val items =
+                    root
+                        .spotifyLibraryTrackItems()
+                        .mapNotNull { it.toSpotifyInitialStatePlaylistSong() }
+                items to root.spotifyLibraryTracksTotal()
+            }.onFailure { error ->
+                Timber.w(error, "Spotify saved tracks page GraphQL failed at %d", safeOffset)
+            }.getOrNull()
+        if (graphResult != null) return graphResult
 
-        runCatching {
-            val root =
-                postGraphQl<JsonObject>(
-                    operation = "fetchLibraryTracks",
-                    variables =
-                        buildJsonObject {
-                            put("uri", "spotify:collection:tracks")
-                            put("offset", 0)
-                            put("limit", 50)
-                        },
-                    cookie = normalizedCookie,
-                    tokenProvider = ::ensureToken,
-                )
-            val items =
-                root
-                    .spotifyLibraryTrackItems()
-                    .mapNotNull { it.toSpotifyInitialStatePlaylistSong() }
-            likedSongsPlaylist =
-                spotifyLikedSongsPlaylist(
-                    songs = items,
-                    total = root.spotifyLibraryTracksTotal(),
-                )
-        }.onFailure { error ->
-            Timber.w(error, "Spotify internal saved tracks failed")
-        }
-
-        runCatching {
-            loadSpotifyLibraryV3Items(
-                filter = "Playlists",
+        val restPage =
+            spotifyApiGet(
+                url =
+                    "https://api.spotify.com/v1/me/tracks"
+                        .toHttpUrl()
+                        .newBuilder()
+                        .addQueryParameter("offset", safeOffset.toString())
+                        .addQueryParameter("limit", safeLimit.coerceAtMost(50).toString())
+                        .addQueryParameter("market", "from_token")
+                        .build(),
                 normalizedCookie = normalizedCookie,
-            ).mapNotNull { it.toSpotifyGraphPlaylistItem() }
-        }.onSuccess { items ->
-            sections.addSpotifyHomeSection("Spotify playlists", listOfNotNull(likedSongsPlaylist) + items.withoutLikedSongsDuplicate())
-        }.onFailure { error ->
-            Timber.w(error, "Spotify internal playlists failed")
-            sections.addSpotifyHomeSection("Spotify playlists", listOfNotNull(likedSongsPlaylist))
-        }
-
-        runCatching {
-            loadSpotifyLibraryV3Items(
-                filter = "Albums",
-                normalizedCookie = normalizedCookie,
-            ).mapNotNull { it.toSpotifyGraphAlbumItem() }
-        }.onSuccess { items ->
-            sections.addSpotifyHomeSection("Saved Spotify albums", items)
-        }.onFailure { error ->
-            Timber.w(error, "Spotify internal albums failed")
-        }
-
-        runCatching {
-            loadSpotifyLibraryV3Items(
-                filter = "Artists",
-                normalizedCookie = normalizedCookie,
-            ).mapNotNull { it.toSpotifyGraphArtistItem() }
-        }.onSuccess { items ->
-            sections.addSpotifyHomeSection("Followed Spotify artists", items)
-        }.onFailure { error ->
-            Timber.w(error, "Spotify internal artists failed")
-        }
-
-        runCatching {
-            resolveNewReleasesForFollowedArtists(normalizedCookie).map { it.album }
-        }.onSuccess { items ->
-            sections.addSpotifyHomeSection("New releases", items)
-        }.onFailure { error ->
-            Timber.w(error, "Spotify new releases failed")
-        }
-
-        return HomePage(
-            chips = null,
-            sections = sections,
-        )
+                operation = "Spotify saved tracks page",
+            )
+        val songs =
+            restPage
+                .array("items")
+                .orEmpty()
+                .mapNotNull { it.obj?.obj("track")?.toSpotifyPlaylistSong() }
+        return songs to restPage.long("total")?.toInt()
     }
+
+    private suspend fun resolveLibraryPageFromGraphQl(normalizedCookie: String): HomePage =
+        coroutineScope {
+            val likedDeferred =
+                async(Dispatchers.IO) {
+                    runCatching {
+                        val root =
+                            postGraphQl<JsonObject>(
+                                operation = "fetchLibraryTracks",
+                                variables =
+                                    buildJsonObject {
+                                        put("uri", "spotify:collection:tracks")
+                                        put("offset", 0)
+                                        put("limit", 50)
+                                    },
+                                cookie = normalizedCookie,
+                                tokenProvider = ::ensureWebToken,
+                            )
+                        val items =
+                            root
+                                .spotifyLibraryTrackItems()
+                                .mapNotNull { it.toSpotifyInitialStatePlaylistSong() }
+                        spotifyLikedSongsPlaylist(
+                            songs = items,
+                            total = root.spotifyLibraryTracksTotal(),
+                        )
+                    }.onFailure { error ->
+                        Timber.w(error, "Spotify internal saved tracks failed")
+                    }.getOrNull()
+                }
+
+            val playlistsDeferred =
+                async(Dispatchers.IO) {
+                    runCatching {
+                        loadSpotifyLibraryV3Items(
+                            filter = "Playlists",
+                            normalizedCookie = normalizedCookie,
+                            tokenProvider = ::ensureWebToken,
+                        ).mapNotNull { it.toSpotifyGraphPlaylistItem() }
+                    }.onFailure { error ->
+                        Timber.w(error, "Spotify internal playlists failed")
+                    }.getOrNull()
+                }
+
+            val albumsDeferred =
+                async(Dispatchers.IO) {
+                    runCatching {
+                        loadSpotifyLibraryV3Items(
+                            filter = "Albums",
+                            normalizedCookie = normalizedCookie,
+                            tokenProvider = ::ensureWebToken,
+                        ).mapNotNull { it.toSpotifyGraphAlbumItem() }
+                    }.onFailure { error ->
+                        Timber.w(error, "Spotify internal albums failed")
+                    }.getOrNull()
+                }
+
+            val artistsDeferred =
+                async(Dispatchers.IO) {
+                    runCatching {
+                        loadSpotifyLibraryV3Items(
+                            filter = "Artists",
+                            normalizedCookie = normalizedCookie,
+                            tokenProvider = ::ensureWebToken,
+                        ).mapNotNull { it.toSpotifyGraphArtistItem() }
+                    }.onFailure { error ->
+                        Timber.w(error, "Spotify internal artists failed")
+                    }.getOrNull()
+                }
+
+            val likedSongsPlaylist = likedDeferred.await()
+            val playlists = playlistsDeferred.await()
+            val albums = albumsDeferred.await()
+            val artists = artistsDeferred.await()
+
+            val sections = mutableListOf<HomePage.Section>()
+            sections.addSpotifyHomeSection(
+                "Spotify playlists",
+                listOfNotNull(likedSongsPlaylist) + playlists.orEmpty().withoutLikedSongsDuplicate(),
+            )
+            albums?.let { sections.addSpotifyHomeSection("Saved Spotify albums", it) }
+            artists?.let { sections.addSpotifyHomeSection("Followed Spotify artists", it) }
+
+            HomePage(
+                chips = null,
+                sections = sections,
+            )
+        }
 
     private suspend fun loadSpotifyLibraryV3Items(
         filter: String,
         normalizedCookie: String,
+        tokenProvider: suspend (String) -> String = ::ensureWebToken,
     ): List<JsonObject> {
         val items = mutableListOf<JsonObject>()
         var offset = 0
@@ -4760,7 +5106,7 @@ object SpotifyCanvasClient {
                             limit = minOf(LIBRARY_ITEM_PAGE_SIZE, LIBRARY_ITEM_SAFETY_LIMIT - items.size),
                         ),
                     cookie = normalizedCookie,
-                    tokenProvider = ::ensureToken,
+                    tokenProvider = tokenProvider,
                 ).spotifyLibraryV3Items()
 
             if (pageItems.isEmpty()) break
@@ -5150,22 +5496,26 @@ object SpotifyCanvasClient {
     ): ExternalPlaylistPage? {
         val normalizedCookie = normalizeSpotifyCookieInput(cookie) ?: return null
         val normalizedAlbumId = spotifyEntityId(albumId, "album") ?: return null
-        return runCatching {
-            resolveAlbumFromGraphQl(normalizedAlbumId, normalizedCookie)
-        }.onFailure { error ->
-            Timber.w(error, "Spotify album GraphQL load failed for %s", normalizedAlbumId)
-        }.getOrNull()
-            ?.takeIf { it.songs.isNotEmpty() }
-            ?: runCatching {
-                resolveAlbumFromWebApi(normalizedAlbumId, normalizedCookie)
+        val cacheKey = spotifyCacheKey(normalizedCookie, "album", normalizedAlbumId)
+        externalPlaylistCache.fresh(cacheKey)?.let { return it }
+        return (
+            runCatching {
+                resolveAlbumFromGraphQl(normalizedAlbumId, normalizedCookie)
             }.onFailure { error ->
-                Timber.w(error, "Spotify album Web API load failed for %s", normalizedAlbumId)
+                Timber.w(error, "Spotify album GraphQL load failed for %s", normalizedAlbumId)
             }.getOrNull()
-            ?: runCatching {
-                resolveAlbumFromBatchWebApi(normalizedAlbumId, normalizedCookie)
-            }.onFailure { error ->
-                Timber.w(error, "Spotify album batch Web API load failed for %s", normalizedAlbumId)
-            }.getOrNull()
+                ?.takeIf { it.songs.isNotEmpty() }
+                ?: runCatching {
+                    resolveAlbumFromWebApi(normalizedAlbumId, normalizedCookie)
+                }.onFailure { error ->
+                    Timber.w(error, "Spotify album Web API load failed for %s", normalizedAlbumId)
+                }.getOrNull()
+                ?: runCatching {
+                    resolveAlbumFromBatchWebApi(normalizedAlbumId, normalizedCookie)
+                }.onFailure { error ->
+                    Timber.w(error, "Spotify album batch Web API load failed for %s", normalizedAlbumId)
+                }.getOrNull()
+            )?.also { externalPlaylistCache.putFresh(cacheKey, it) }
     }
 
     suspend fun resolveAlbumPage(
@@ -5246,11 +5596,14 @@ object SpotifyCanvasClient {
     ): SpotifyArtistOverview? {
         val normalizedCookie = normalizeSpotifyCookieInput(cookie) ?: return null
         val normalizedArtistId = spotifyEntityId(artistId, "artist") ?: return null
+        val cacheKey = spotifyCacheKey(normalizedCookie, "artistOverview", normalizedArtistId)
+        artistOverviewCache.fresh(cacheKey)?.let { return it }
         return runCatching {
             resolveArtistOverviewFromGraphQl(normalizedArtistId, normalizedCookie)
         }.onFailure { error ->
             Timber.w(error, "Spotify artist overview GraphQL load failed for %s", normalizedArtistId)
         }.getOrNull()
+            ?.also { artistOverviewCache.putFresh(cacheKey, it) }
     }
 
     private suspend fun resolveArtistOverviewFromGraphQl(
@@ -5288,6 +5641,18 @@ object SpotifyCanvasClient {
             val artistRoot = root.obj("data")?.obj("artistUnion") ?: return@withContext null
             val discography = artistRoot.obj("discography")
             val relatedContent = artistRoot.obj("relatedContent")
+            val artistName =
+                artistRoot.obj("profile")?.string("name")
+                    ?: artistRoot.string("name")
+            val artistThumbnail = artistRoot.spotifyArtistImageUrl()
+            val topTracks =
+                discography
+                    ?.obj("topTracks")
+                    ?.array("items")
+                    .orEmpty()
+                    .mapNotNull { item ->
+                        item.obj?.obj("track")?.toSpotifyInitialStatePlaylistSong()
+                    }.distinctBy { it.id }
 
             val popularReleases =
                 discography
@@ -5366,6 +5731,9 @@ object SpotifyCanvasClient {
                 biography = biography,
                 discoveredOn = discoveredOn,
                 featuringPlaylists = featuringPlaylists,
+                name = artistName,
+                thumbnail = artistThumbnail,
+                topTracks = topTracks,
             )
         }
 
@@ -5408,12 +5776,17 @@ object SpotifyCanvasClient {
      */
     suspend fun resolveNewReleasesForFollowedArtists(cookie: String): List<SpotifyNewRelease> {
         val normalizedCookie = normalizeSpotifyCookieInput(cookie) ?: return emptyList()
+        val cacheKey = spotifyCacheKey(normalizedCookie, "newReleases")
+        newReleasesCache[cacheKey]
+            ?.takeIf { System.currentTimeMillis() - it.cachedAt < 15 * 60 * 1000L }
+            ?.let { return it.value }
         return runCatching {
             resolveNewReleasesForFollowedArtistsInternal(normalizedCookie)
         }.onFailure { error ->
             Timber.w(error, "Spotify new releases (followed artists) failed")
         }.getOrNull()
             .orEmpty()
+            .also { if (it.isNotEmpty()) newReleasesCache.putFresh(cacheKey, it) }
     }
 
     private suspend fun resolveNewReleasesForFollowedArtistsInternal(normalizedCookie: String): List<SpotifyNewRelease> {
@@ -5723,29 +6096,60 @@ object SpotifyCanvasClient {
         withContext(Dispatchers.IO) {
             val albumUri = "spotify:album:$albumId"
             val root =
-                postGraphQlWithHashFallback(
-                    operation = "getAlbumNameAndTracks",
-                    variables =
-                        buildJsonObject {
-                            put("uri", albumUri)
-                            put("offset", offset.coerceAtLeast(0))
-                            put("limit", limit.coerceIn(1, GRAPH_PLAYLIST_PAGE_SIZE))
-                        },
-                    cookie = normalizedCookie,
-                    hashOverride = SPOTIFY_GET_ALBUM_NAME_AND_TRACKS_HASH,
-                    tokenProvider = tokenProvider,
-                )
+                runCatching {
+                    postGraphQlWithHashFallback(
+                        operation = "getAlbum",
+                        variables =
+                            buildJsonObject {
+                                put("uri", albumUri)
+                                put("locale", "")
+                                put("offset", offset.coerceAtLeast(0))
+                                put("limit", limit.coerceIn(1, GRAPH_PLAYLIST_PAGE_SIZE))
+                            },
+                        cookie = normalizedCookie,
+                        hashOverride = SPOTIFY_GET_ALBUM_HASH,
+                        tokenProvider = tokenProvider,
+                    )
+                }.getOrElse {
+                    postGraphQlWithHashFallback(
+                        operation = "getAlbumNameAndTracks",
+                        variables =
+                            buildJsonObject {
+                                put("uri", albumUri)
+                                put("offset", offset.coerceAtLeast(0))
+                                put("limit", limit.coerceIn(1, GRAPH_PLAYLIST_PAGE_SIZE))
+                            },
+                        cookie = normalizedCookie,
+                        hashOverride = SPOTIFY_GET_ALBUM_NAME_AND_TRACKS_HASH,
+                        tokenProvider = tokenProvider,
+                    )
+                }
             val albumRoot = root.obj("data")?.obj("albumUnion") ?: return@withContext null
             val trackPage = albumRoot.obj("tracksV2")
             val rawItems = trackPage?.array("items").orEmpty()
-            val trackIds =
-                rawItems.mapNotNull { item ->
-                    item.obj?.obj("track")?.spotifyGraphTrackId()
-                }
-            val hydratedTracks = hydrateSpotifyTrackIds(trackIds, normalizedCookie, tokenProvider)
             val albumTitle = albumRoot.string("name") ?: "Spotify album"
             val albumThumbnail = albumRoot.spotifyInitialStateImageUrl()
             val albumModel = Album(name = albumTitle, id = albumUri)
+            val parsedDirect = mutableMapOf<String, SongItem>()
+            val missingIds = mutableListOf<String>()
+            val trackIds =
+                rawItems.mapNotNull { item ->
+                    val trackObj = item.obj?.obj("track") ?: return@mapNotNull null
+                    val id = trackObj.spotifyGraphTrackId() ?: return@mapNotNull null
+                    val direct = trackObj.toSpotifyInitialStatePlaylistSong()?.takeIf { it.artists.isNotEmpty() }
+                    if (direct != null) {
+                        parsedDirect[id] = direct
+                    } else {
+                        missingIds += id
+                    }
+                    id
+                }
+            val hydratedTracks =
+                if (missingIds.isEmpty()) {
+                    parsedDirect
+                } else {
+                    parsedDirect + hydrateSpotifyTrackIds(missingIds, normalizedCookie, tokenProvider)
+                }
             val songs =
                 trackIds.mapNotNull { trackId ->
                     hydratedTracks[trackId]?.let { song ->
@@ -6385,40 +6789,74 @@ object SpotifyCanvasClient {
                     total = initialTotalCount,
                 )
 
-        while (nextOffset != null && songs.size < PLAYLIST_TRACK_SAFETY_LIMIT) {
-            val requestedOffset = nextOffset
-            val page =
-                postPlaylistMetadataGraphQl(
-                    playlistUri = playlistUri,
-                    offset = requestedOffset,
-                    limit = GRAPH_PLAYLIST_PAGE_SIZE,
-                    cookie = normalizedCookie,
-                    tokenProvider = tokenProvider,
-                )
-
-            val pageContent = page.obj("data")?.obj("playlistV2")?.obj("content") ?: break
-            val trackPage = resolveSpotifyGraphPlaylistTrackPage(pageContent, normalizedCookie, tokenProvider)
-            if (trackPage.rawItemCount <= 0) break
-            if (trackPage.songs.isEmpty() && trackPage.trackIds.isNotEmpty()) break
-            songs += trackPage.songs
-
-            val pagingInfo = pageContent.obj("pagingInfo")
-            val pageOffset = pagingInfo?.long("offset")?.toInt() ?: requestedOffset
-            val candidateOffset = pagingInfo?.long("nextOffset")?.toInt()
-            totalCount = totalCount ?: pageContent.spotifyGraphContentTotal()
-            val expectedTotal = totalCount
-            nextOffset =
-                candidateOffset
-                    ?.takeIf { it > pageOffset }
-                    ?: spotifyPagedNextOffset(
-                        nextUrl = null,
-                        pageOffset = pageOffset,
-                        itemCount = trackPage.rawItemCount,
-                        total = expectedTotal,
+        if (totalCount != null && nextOffset != null && nextOffset < totalCount) {
+            val targetTotal = minOf(totalCount, PLAYLIST_TRACK_SAFETY_LIMIT)
+            val offsets = generateSequence(nextOffset) { it + GRAPH_PLAYLIST_PAGE_SIZE }.takeWhile { it < targetTotal }.toList()
+            for (batch in offsets.chunked(4)) {
+                val pages =
+                    coroutineScope {
+                        batch.map { requestedOffset ->
+                            async(Dispatchers.IO) {
+                                runCatching {
+                                    postPlaylistMetadataGraphQl(
+                                        playlistUri = playlistUri,
+                                        offset = requestedOffset,
+                                        limit = GRAPH_PLAYLIST_PAGE_SIZE,
+                                        cookie = normalizedCookie,
+                                        tokenProvider = tokenProvider,
+                                    ).obj("data")?.obj("playlistV2")?.obj("content")?.let { pageContent ->
+                                        resolveSpotifyGraphPlaylistTrackPage(pageContent, normalizedCookie, tokenProvider)
+                                    }
+                                }.getOrNull()
+                            }
+                        }.awaitAll()
+                    }
+                var stopped = false
+                for (trackPage in pages) {
+                    if (trackPage == null || trackPage.rawItemCount <= 0 || (trackPage.songs.isEmpty() && trackPage.trackIds.isNotEmpty())) {
+                        stopped = true
+                        break
+                    }
+                    songs += trackPage.songs
+                }
+                if (stopped) break
+            }
+        } else {
+            while (nextOffset != null && songs.size < PLAYLIST_TRACK_SAFETY_LIMIT) {
+                val requestedOffset = nextOffset
+                val page =
+                    postPlaylistMetadataGraphQl(
+                        playlistUri = playlistUri,
+                        offset = requestedOffset,
+                        limit = GRAPH_PLAYLIST_PAGE_SIZE,
+                        cookie = normalizedCookie,
+                        tokenProvider = tokenProvider,
                     )
 
-            if (totalCount != null && songs.size >= totalCount) {
-                break
+                val pageContent = page.obj("data")?.obj("playlistV2")?.obj("content") ?: break
+                val trackPage = resolveSpotifyGraphPlaylistTrackPage(pageContent, normalizedCookie, tokenProvider)
+                if (trackPage.rawItemCount <= 0) break
+                if (trackPage.songs.isEmpty() && trackPage.trackIds.isNotEmpty()) break
+                songs += trackPage.songs
+
+                val pagingInfo = pageContent.obj("pagingInfo")
+                val pageOffset = pagingInfo?.long("offset")?.toInt() ?: requestedOffset
+                val candidateOffset = pagingInfo?.long("nextOffset")?.toInt()
+                totalCount = totalCount ?: pageContent.spotifyGraphContentTotal()
+                val expectedTotal = totalCount
+                nextOffset =
+                    candidateOffset
+                        ?.takeIf { it > pageOffset }
+                        ?: spotifyPagedNextOffset(
+                            nextUrl = null,
+                            pageOffset = pageOffset,
+                            itemCount = trackPage.rawItemCount,
+                            total = expectedTotal,
+                        )
+
+                if (totalCount != null && songs.size >= totalCount) {
+                    break
+                }
             }
         }
 
@@ -7313,6 +7751,7 @@ object SpotifyCanvasClient {
         audioFeaturesCache[trackId]
             ?.takeIf { now - it.cachedAt < CACHE_TTL_MS }
             ?.let { return it.value }
+        if (isRestBackedOff()) return null
 
         val result =
             runCatching {
@@ -7330,6 +7769,7 @@ object SpotifyCanvasClient {
                     client.newCall(request).execute().use { response ->
                         val body = response.body.string()
                         if (!response.isSuccessful) {
+                            if (response.code == 429) recordRestBackoff(response.header("Retry-After"))
                             Timber.tag("SpotifyMix").d(
                                 "Spotify audio-features unavailable for $trackId: ${response.code} ${body.take(120)}",
                             )
@@ -7445,40 +7885,93 @@ object SpotifyCanvasClient {
         variables: JsonObject,
         cookie: String,
         hashOverride: String? = null,
-        noinline tokenProvider: suspend (String) -> String = ::ensureToken,
-    ): T =
-        withContext(Dispatchers.IO) {
-            val token = tokenProvider(cookie)
-            val resolvedHash = hashOverride ?: resolveGraphQlHash(operation)
-            runCatching {
-                executeGraphQlRequest<T>(
-                    operation = operation,
-                    hash = resolvedHash,
-                    variables = variables,
-                    cookie = cookie,
-                    token = token,
-                )
-            }.getOrElse { firstError ->
-                if (hashOverride != null) throw firstError
-                invalidateGraphQlHash(operation)
-                val refreshedHash = resolveGraphQlHash(operation, forceRefresh = true)
-                if (refreshedHash == resolvedHash) {
-                    throw firstError
-                }
-                runCatching {
-                    executeGraphQlRequest<T>(
+        noinline tokenProvider: suspend (String) -> String = ::ensureWebToken,
+    ): T = json.decodeFromString<T>(postGraphQlRaw(operation, variables, cookie, hashOverride, tokenProvider))
+
+    private suspend fun postGraphQlRaw(
+        operation: String,
+        variables: JsonObject,
+        cookie: String,
+        hashOverride: String? = null,
+        tokenProvider: suspend (String) -> String = ::ensureWebToken,
+    ): String =
+        coroutineScope {
+            val tokenDeferred = async(Dispatchers.IO) { tokenProvider(cookie) }
+            val clientTokenDeferred = async(Dispatchers.IO) { ensureClientTokenBestEffort(cookie) }
+            val hashDeferred = async(Dispatchers.IO) { hashOverride ?: resolveGraphQlHash(operation) }
+
+            var currentToken = tokenDeferred.await()
+            val resolvedClientToken = clientTokenDeferred.await()
+            val resolvedHash = hashDeferred.await()
+
+            suspend fun send(
+                hash: String,
+                bearer: String,
+            ): String =
+                withContext(Dispatchers.IO) {
+                    executeGraphQlBody(
                         operation = operation,
-                        hash = refreshedHash,
+                        hash = hash,
                         variables = variables,
                         cookie = cookie,
-                        token = token,
+                        token = bearer,
+                        clientToken = resolvedClientToken,
                     )
-                }.getOrElse { retryError ->
-                    retryError.addSuppressed(firstError)
-                    throw retryError
                 }
+
+            var authRetried = false
+            try {
+                val body = send(resolvedHash, currentToken)
+                if (hashOverride == null && body.contains("\"errors\"", ignoreCase = true) && isPersistedQueryHashError(body)) {
+                    invalidateGraphQlHash(operation)
+                    val refreshedHash = resolveGraphQlHash(operation, forceRefresh = true)
+                    if (refreshedHash != resolvedHash) {
+                        return@coroutineScope send(refreshedHash, currentToken)
+                    }
+                }
+                body
+            } catch (firstError: SpotifyApiException) {
+                if (firstError.statusCode == 401 && !authRetried) {
+                    authRetried = true
+                    webTokenMutex.withLock {
+                        if (webToken == currentToken) {
+                            webToken = null
+                            webTokenExpiryMs = 0L
+                        }
+                    }
+                    tokenMutex.withLock {
+                        if (token == currentToken) {
+                            token = null
+                            tokenExpiryMs = 0L
+                        }
+                    }
+                    currentToken = tokenProvider(cookie)
+                    return@coroutineScope send(resolvedHash, currentToken)
+                }
+                if (firstError.statusCode == 403 && !authRetried && tokenProvider != ::ensureToken) {
+                    authRetried = true
+                    currentToken = ensureToken(cookie)
+                    return@coroutineScope send(resolvedHash, currentToken)
+                }
+                if (hashOverride == null && firstError.statusCode == 400 && isPersistedQueryHashError(firstError.message)) {
+                    invalidateGraphQlHash(operation)
+                    val refreshedHash = resolveGraphQlHash(operation, forceRefresh = true)
+                    if (refreshedHash != resolvedHash) {
+                        return@coroutineScope send(refreshedHash, currentToken)
+                    }
+                }
+                throw firstError
             }
         }
+
+    private fun isPersistedQueryHashError(text: String?): Boolean =
+        !text.isNullOrBlank() &&
+            (
+                text.contains("PersistedQueryNotFound", ignoreCase = true) ||
+                    text.contains("PersistedQueryNotSupported", ignoreCase = true) ||
+                    text.contains("persisted", ignoreCase = true) ||
+                    text.contains("sha256Hash", ignoreCase = true)
+                )
 
     private suspend fun spotifyLegacyGraphQlGet(
         operation: String,
@@ -7522,13 +8015,14 @@ object SpotifyCanvasClient {
             }
         }
 
-    private inline fun <reified T> executeGraphQlRequest(
+    private fun executeGraphQlBody(
         operation: String,
         hash: String,
         variables: JsonObject,
         cookie: String,
         token: String,
-    ): T {
+        clientToken: String? = null,
+    ): String {
         val requestBuilder =
             Request
                 .Builder()
@@ -7551,13 +8045,23 @@ object SpotifyCanvasClient {
                 .header("Referer", WEB_REFERER)
                 .header("Origin", WEB_ORIGIN)
                 .header("Authorization", "Bearer $token")
+        if (!clientToken.isNullOrBlank()) {
+            requestBuilder.header("client-token", clientToken)
+        }
         if (cookie.isNotBlank()) {
             requestBuilder.header("Cookie", cookie)
         }
         val request = requestBuilder.build()
 
         client.newCall(request).execute().use { response ->
-            return json.decodeFromString<T>(response.requireBody(operation))
+            val body = response.body.string()
+            if (!response.isSuccessful) {
+                throw SpotifyApiException(
+                    statusCode = response.code,
+                    message = "$operation failed: ${body.ifBlank { "${response.code} ${response.message}" }}",
+                )
+            }
+            return body.ifBlank { error("$operation returned an empty response") }
         }
     }
 
@@ -7571,6 +8075,7 @@ object SpotifyCanvasClient {
             graphHashCache[hashOperation]
                 ?.takeIf { now - it.cachedAt < GRAPH_HASH_CACHE_TTL_MS }
                 ?.let { return it.value }
+            DEFAULT_GRAPHQL_HASHES[hashOperation]?.let { return it }
         }
 
         return graphHashMutex.withLock {
@@ -7578,6 +8083,7 @@ object SpotifyCanvasClient {
                 graphHashCache[hashOperation]
                     ?.takeIf { now - it.cachedAt < GRAPH_HASH_CACHE_TTL_MS }
                     ?.let { return@withLock it.value }
+                DEFAULT_GRAPHQL_HASHES[hashOperation]?.let { return@withLock it }
             }
 
             val resolved =
@@ -7615,6 +8121,20 @@ object SpotifyCanvasClient {
             val bundles = pickWebPlayerBundles(html)
             check(bundles.isNotEmpty()) { "Spotify web-player bundle not found" }
 
+            fun recordHashes(body: String) {
+                val extracted = findAllOperationHashes(body, operations - found.keys)
+                val now = System.currentTimeMillis()
+                extracted.forEach { (op, hash) ->
+                    found.putIfAbsent(op, hash)
+                    graphHashCache[op] = CachedString(hash, now)
+                }
+            }
+
+            val hints =
+                operations
+                    .flatMap { it.split(Regex("(?=[A-Z])|[^A-Za-z0-9]+")).map { part -> part.lowercase(Locale.US) } }
+                    .filter { it.length >= 4 && it !in setOf("fetch", "query", "get", "and", "tracks", "items", "from", "with", "metadata", "contents") }
+
             for (bundle in bundles) {
                 if (operations.all { found[it] != null }) break
                 val mainBody =
@@ -7624,17 +8144,26 @@ object SpotifyCanvasClient {
                         }.getOrNull()
                         ?: continue
 
-                found.putAllMissing(findOperationHashes(mainBody, operations - found.keys))
+                recordHashes(mainBody)
                 if (operations.all { found[it] != null }) break
 
                 val baseUrl = bundle.substringBeforeLast('/', missingDelimiterValue = bundle) + "/"
-                parseWebpackChunks(mainBody).forEach { chunk ->
-                    if (operations.all { found[it] != null }) return@forEach
-                    val body =
-                        runCatching { fetchSpotifyHashResolverText(baseUrl + chunk, "Spotify web-player chunk") }
-                            .getOrNull()
-                            ?: return@forEach
-                    found.putAllMissing(findOperationHashes(body, operations - found.keys))
+                val chunks =
+                    parseWebpackChunks(mainBody).sortedBy { chunk ->
+                        val lower = chunk.lowercase(Locale.US)
+                        if (hints.any { it in lower }) 0 else 1
+                    }
+                for (batch in chunks.chunked(4)) {
+                    if (operations.all { found[it] != null }) break
+                    val bodies =
+                        coroutineScope {
+                            batch.map { chunk ->
+                                async(Dispatchers.IO) {
+                                    runCatching { fetchSpotifyHashResolverText(baseUrl + chunk, "Spotify web-player chunk") }.getOrNull()
+                                }
+                            }.awaitAll()
+                        }
+                    bodies.filterNotNull().forEach(::recordHashes)
                 }
             }
 
@@ -7676,6 +8205,7 @@ object SpotifyCanvasClient {
                 when {
                     src.contains("/web-player/web-player.") -> 0
                     src.contains("/mobile-web-player/mobile-web-player.") -> 1
+                    src.contains("vendor~") || src.contains("encore~") -> 3
                     else -> 2
                 }
             }.toList()
@@ -7800,12 +8330,21 @@ object SpotifyCanvasClient {
             map.values.count { it.contains('-') || it.contains('/') }.toDouble() / map.size.toDouble()
         }
 
-    private fun findOperationHashes(
+    private fun findAllOperationHashes(
         body: String,
         operations: Set<String>,
     ): Map<String, String> =
         buildMap {
+            val tupleRegex = Regex("""["']([A-Za-z0-9_]+)["']\s*,\s*["'](?:query|mutation)["']\s*,\s*["']([a-f0-9]{64})["']""")
+            tupleRegex.findAll(body).forEach { match ->
+                putIfAbsent(match.groupValues[1], match.groupValues[2])
+            }
+            val pqRegex = Regex("""operationName:\s*["']([A-Za-z0-9_]+)["'][\s\S]{0,400}?sha256Hash:\s*["']([a-f0-9]{64})["']""")
+            pqRegex.findAll(body).forEach { match ->
+                putIfAbsent(match.groupValues[1], match.groupValues[2])
+            }
             operations.forEach { operation ->
+                if (containsKey(operation)) return@forEach
                 val escaped = Regex.escape(operation)
                 val patterns =
                     listOf(
@@ -7819,12 +8358,6 @@ object SpotifyCanvasClient {
                     }?.let { hash -> put(operation, hash) }
             }
         }
-
-    private fun MutableMap<String, String>.putAllMissing(values: Map<String, String>) {
-        values.forEach { (key, value) ->
-            putIfAbsent(key, value)
-        }
-    }
 
     private suspend fun spotifyApiGet(
         url: HttpUrl,
@@ -7886,6 +8419,9 @@ object SpotifyCanvasClient {
             client.newCall(request).execute().use { response ->
                 val body = response.body.string()
                 if (!response.isSuccessful) {
+                    if (response.code == 429 && url.host == "api.spotify.com") {
+                        recordRestBackoff(response.header("Retry-After"))
+                    }
                     throw SpotifyApiException(
                         statusCode = response.code,
                         message = "$operation failed: ${body.ifBlank { "${response.code} ${response.message}" }}",
@@ -8098,9 +8634,11 @@ object SpotifyCanvasClient {
         }
 
     private suspend fun createWebPlayerAccessToken(spDc: String): WebAccessToken =
-        withContext(Dispatchers.IO) {
-            val nuance = getLatestNuance()
-            val serverTimeSeconds = getSpotifyServerTimeSeconds()
+        coroutineScope {
+            val nuanceDeferred = async(Dispatchers.IO) { getLatestNuance() }
+            val serverTimeDeferred = async(Dispatchers.IO) { getSpotifyServerTimeSeconds() }
+            val nuance = nuanceDeferred.await()
+            val serverTimeSeconds = serverTimeDeferred.await()
             val totp = generateTotp(nuance.secret, serverTimeSeconds)
             val url =
                 WEB_TOKEN_URL
@@ -8124,11 +8662,16 @@ object SpotifyCanvasClient {
                     .get()
                     .build()
 
-            client.newCall(request).execute().use { response ->
-                json
-                    .decodeFromString<WebTokenResponse>(
-                        response.requireBody("Spotify web token"),
-                    ).toToken()
+            withContext(Dispatchers.IO) {
+                client.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        serverTimeOffsetSec = null
+                    }
+                    json
+                        .decodeFromString<WebTokenResponse>(
+                            response.requireBody("Spotify web token"),
+                        ).toToken()
+                }
             }
         }
 
@@ -8136,39 +8679,59 @@ object SpotifyCanvasClient {
         val now = System.currentTimeMillis()
         cachedNuance?.takeIf { now - cachedNuanceFetchedAtMs < NUANCE_CACHE_TTL_MS }?.let { return it }
         return withContext(Dispatchers.IO) {
-            val request =
-                Request
-                    .Builder()
-                    .url(NUANCE_GIST_URL)
-                    .header("User-Agent", "MetroFuse")
-                    .header("Accept", "application/vnd.github+json")
-                    .get()
-                    .build()
+            fun parseNuances(array: JsonArray): SpotifyNuance? =
+                array
+                    .mapNotNull { element ->
+                        val obj = element as? JsonObject ?: return@mapNotNull null
+                        SpotifyNuance(
+                            secret = obj.string("s") ?: return@mapNotNull null,
+                            version = obj.int("v") ?: return@mapNotNull null,
+                        )
+                    }.maxByOrNull { it.version }
 
-            client.newCall(request).execute().use { response ->
-                val root = json.parseToJsonElement(response.requireBody("Spotify nuance")).jsonObject
-                val content =
-                    root
-                        .obj("files")
-                        ?.obj("nuances.json")
-                        ?.string("content")
-                        ?: error("Spotify nuance gist missing nuances.json")
-                val nuance =
-                    (json.parseToJsonElement(content) as? JsonArray)
-                        .orEmpty()
-                        .mapNotNull { element ->
-                            val obj = element as? JsonObject ?: return@mapNotNull null
-                            SpotifyNuance(
-                                secret = obj.string("s") ?: return@mapNotNull null,
-                                version = obj.int("v") ?: return@mapNotNull null,
-                            )
-                        }.maxByOrNull { it.version }
-                        ?: error("Spotify nuance gist returned no usable entries")
+            val rawNuance =
+                runCatching {
+                    val request =
+                        Request
+                            .Builder()
+                            .url(NUANCE_RAW_GIST_URL)
+                            .header("User-Agent", "MetroFuse")
+                            .header("Accept", "application/json")
+                            .get()
+                            .build()
+                    client.newCall(request).execute().use { response ->
+                        val array = json.parseToJsonElement(response.requireBody("Spotify raw nuance")) as? JsonArray
+                        array?.let(::parseNuances)
+                    }
+                }.getOrNull()
 
-                cachedNuance = nuance
-                cachedNuanceFetchedAtMs = System.currentTimeMillis()
-                nuance
-            }
+            val nuance =
+                rawNuance
+                    ?: runCatching {
+                        val request =
+                            Request
+                                .Builder()
+                                .url(NUANCE_GIST_URL)
+                                .header("User-Agent", "MetroFuse")
+                                .header("Accept", "application/vnd.github+json")
+                                .get()
+                                .build()
+                        client.newCall(request).execute().use { response ->
+                            val root = json.parseToJsonElement(response.requireBody("Spotify nuance")).jsonObject
+                            val content =
+                                root
+                                    .obj("files")
+                                    ?.obj("nuances.json")
+                                    ?.string("content")
+                                    ?: return@use null
+                            (json.parseToJsonElement(content) as? JsonArray)?.let(::parseNuances)
+                        }
+                    }.getOrNull()
+                    ?: FALLBACK_NUANCE
+
+            cachedNuance = nuance
+            cachedNuanceFetchedAtMs = System.currentTimeMillis()
+            nuance
         }
     }
 
@@ -8229,8 +8792,13 @@ object SpotifyCanvasClient {
             }
         }
 
-    private suspend fun getSpotifyServerTimeSeconds(): Long =
-        withContext(Dispatchers.IO) {
+    private suspend fun getSpotifyServerTimeSeconds(): Long {
+        val now = System.currentTimeMillis()
+        val cachedOffset = serverTimeOffsetSec
+        if (cachedOffset != null && now - serverTimeFetchedAtMs < SERVER_TIME_CACHE_TTL_MS) {
+            return (now / 1000L) + cachedOffset
+        }
+        return withContext(Dispatchers.IO) {
             val request =
                 Request
                     .Builder()
@@ -8242,9 +8810,13 @@ object SpotifyCanvasClient {
 
             client.newCall(request).execute().use { response ->
                 val root = json.parseToJsonElement(response.requireBody("Spotify server time")).jsonObject
-                root.long("serverTime") ?: System.currentTimeMillis() / 1000L
+                val sec = root.long("serverTime") ?: (System.currentTimeMillis() / 1000L)
+                serverTimeOffsetSec = sec - (System.currentTimeMillis() / 1000L)
+                serverTimeFetchedAtMs = System.currentTimeMillis()
+                sec
             }
         }
+    }
 
     private fun generateTotp(
         base32Secret: String,
@@ -10895,3 +11467,24 @@ private fun disfavoredPenalty(
         }
     }
 }
+
+private suspend fun OkHttpClient.executeCancellable(request: Request): Response =
+    suspendCancellableCoroutine { continuation ->
+        val call = newCall(request)
+        continuation.invokeOnCancellation { call.cancel() }
+        call.enqueue(
+            object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (!continuation.isCancelled) continuation.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    if (continuation.isCancelled) {
+                        response.close()
+                    } else {
+                        continuation.resume(response)
+                    }
+                }
+            },
+        )
+    }

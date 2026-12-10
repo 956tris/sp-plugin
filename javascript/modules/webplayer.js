@@ -44,7 +44,15 @@ export function machineTrackId(value) {
 }
 export function machineTrack(value) {
   const id=machineTrackId(value);if(!id)return null;const meta=value.metadata??value;
-  const artists=Array.isArray(meta.artists)?meta.artists:Array.isArray(value.artists)?value.artists:[{name:meta.artist_name??meta.artist??meta.artistName}].filter(x=>x.name);
+  let artists;
+  if(Array.isArray(meta.artists))artists=meta.artists;
+  else if(Array.isArray(value.artists))artists=value.artists;
+  else {
+    artists=[];
+    const firstName=meta.artist_name??meta.artist??meta.artistName;
+    if(firstName)artists.push({name:firstName,uri:meta.artist_uri??meta.artistUri});
+    for(let i=1;i<20;i++){const n=meta['artist_name:'+i];if(!n)break;artists.push({name:n,uri:meta['artist_uri:'+i]});}
+  }
   const album={name:meta.group_name??meta.album_name??meta.album_title??meta.albumName??meta.album??value.album?.name??'',uri:meta.group_uri??meta.album_uri??value.album?.uri,
     coverArt:value.album?.coverArt,
     images:[...(Array.isArray(value.album?.images)?value.album.images:[]),{url:meta.image_large_url??meta.image_url??meta.imageUrl??meta.image??meta.cover_url}]};
@@ -76,7 +84,10 @@ export function clusterQueue(value,{allowSparse=false}={}) {
   const state=value?.cluster?.player_state??value?.player_state;if(!state?.track)return null;
   const parse=allowSparse?queueTrackEntry:machineTrack;
   const current=parse(state.track);if(!current)return null;
-  if(!Array.isArray(state.next_tracks)||state.next_tracks.length>1000)return null;const upcoming=state.next_tracks.map(parse);if(upcoming.some(item=>!item))return null;const tracks=[current,...upcoming];
+  if(!Array.isArray(state.next_tracks)||state.next_tracks.length>1000)return null;
+  const isMarker=item=>typeof item?.uri==='string'&&/^spotify:(?:delimiter|meta:)/i.test(item.uri);
+  const upcoming=state.next_tracks.filter(item=>!isMarker(item)).map(parse);
+  if(upcoming.some(item=>!item))return null;const tracks=[current,...upcoming];
   return {tracks,currentIndex:0,contextUri:state.context_uri??state.context?.uri,complete:true};
 }
 export function webApiQueue(value) {
@@ -113,14 +124,15 @@ export function historyEvents(session,kind,position=0,nextPlaybackId='',endPosit
   return [{type:'jssdk_playback_stats',message:stats},{type:'track_stream_verification',message:{...common,ms_played:position,ms_nominal_played:position,sequence_id:1,next_playback_id:nextPlaybackId,playback_service:'web_player'}}];
 }
 export class SpotifyWebPlayer {
-  constructor(session,catalog) {this.auth=session;this.catalog=catalog;this.host=session.host;this.device=null;this.current=null;this.queueCache=null;this.queueMetadata=new Map();this.connectWebgate=null;this.openPromise=null;this.commands=[];this.blockedUntil=0;this.tail=Promise.resolve();this.stopped=false;this.lastSessionTime=0;this.resolvedCache=new Map();this.pendingObservation=null;this.protectedOccurrence=null;}
+  constructor(session,catalog) {this.auth=session;this.catalog=catalog;this.host=session.host;this.device=null;this.current=null;this.queueCache=null;this.queueMetadata=new Map();this.connectWebgate=null;this.dealerUrl=null;this.openPromise=null;this.commands=[];this.blockedUntil=0;this.tail=Promise.resolve();this.stopped=false;this.lastSessionTime=0;this.resolvedCache=new Map();this.pendingObservation=null;this.protectedOccurrence=null;this.lastClusterPushAt=0;this.activeDeviceId=null;this.activeDeviceAt=0;}
   check(snapshot) {this.auth.check(snapshot);if(this.stopped)throw Error('PLUGIN_STOPPED');}
   enqueue(fn) {const result=this.tail.then(fn);this.tail=result.catch(error=>{if(error.message!=='ACCOUNT_CHANGED'&&error.message!=='PLUGIN_STOPPED'){const code=/^SPOTIFY_[A-Z_0-9]+$/.test(error.message)?error.message:'UNKNOWN_ERROR';this.host.log('Spotify Web Player operation failed ('+code+')');}});return result;}
-  async post(path,body,snapshot,method='POST') {
+  async post(path,body,snapshot,method='POST',{keepDeviceOnConflict=false}={}) {
+    if(!this.device)throw Error('SPOTIFY_DEALER_CLOSED');
     try{return await this.auth.json(this.device.webgate+path,{method,headers:{'Content-Type':'application/json'},body:JSON.stringify(body)},snapshot);}
     catch(error){
-      if(error.message==='SPOTIFY_HTTP_429')this.blockedUntil=Date.now()+120000;
-      if(['SPOTIFY_HTTP_404','SPOTIFY_HTTP_409','SPOTIFY_HTTP_410'].includes(error.message))await this.closeDevice();
+      if(error.message==='SPOTIFY_HTTP_429')this.blockedUntil=Date.now()+45000;
+      if(error.message==='SPOTIFY_HTTP_404'||(error.message==='SPOTIFY_HTTP_409'&&!keepDeviceOnConflict))await this.closeDevice();
       throw error;
     }
   }
@@ -131,22 +143,39 @@ export class SpotifyWebPlayer {
     const promise=(async()=>{
       await this.closeDevice();this.check(snapshot);
       if(!this.host.socket?.open||!this.host.socket?.receive)throw Error('SDK_WEBSOCKET_REQUIRED');
-      const endpoints=await this.auth.publicJson('https://apresolve.spotify.com/?type=dealer-g2&type=spclient');
-      const dealer=endpoints['dealer-g2']?.[0],webgate=endpoints.spclient?.[0];
-      if(typeof dealer!=='string'||typeof webgate!=='string'||![dealer,webgate].every(x=>/^[A-Za-z0-9.-]+\.spotify\.com(?::443)?$/.test(x)))throw Error('INVALID_SPOTIFY_ENDPOINT');
-      let token;
-      try{token=await this.auth.token(snapshot);}catch(error){this.check(snapshot);token=await this.auth.desktopToken(snapshot);}
-      const id=await this.host.socket.open({url:'wss://'+dealer.replace(/:443$/,'')+'?access_token='+encodeURIComponent(token)});
+      const resolveEndpoints=async()=>{
+        if(this.dealerUrl&&this.connectWebgate)return {dealer:this.dealerUrl,webgate:this.connectWebgate};
+        const endpoints=await this.auth.publicJson('https://apresolve.spotify.com/?type=dealer-g2&type=spclient');
+        this.check(snapshot);
+        const dealer=endpoints['dealer-g2']?.[0],webgate=endpoints.spclient?.[0];
+        if(typeof dealer!=='string'||typeof webgate!=='string'||![dealer,webgate].every(x=>/^[A-Za-z0-9.-]+\.spotify\.com(?::443)?$/.test(x)))throw Error('INVALID_SPOTIFY_ENDPOINT');
+        this.dealerUrl='wss://'+dealer.replace(/:443$/,'');
+        this.connectWebgate='https://'+webgate.replace(/:443$/,'');
+        return {dealer:this.dealerUrl,webgate:this.connectWebgate};
+      };
+      const [{dealer,webgate},token]=await Promise.all([
+        resolveEndpoints(),
+        this.auth.token(snapshot).catch(error=>{this.check(snapshot);return this.auth.desktopToken(snapshot);})
+      ]);
+      const id=await this.host.socket.open({url:dealer+'?access_token='+encodeURIComponent(token)});
       try{this.check(snapshot);}catch(error){await this.host.socket.close(id);throw error;}
-      const device={id,revision:snapshot.revision,webgate:'https://'+webgate.replace(/:443$/,''),deviceId:randomId(40),created:Date.now(),sequence:0,unsubscribe:null};this.device=device;
+      const device={id,revision:snapshot.revision,webgate,deviceId:randomId(40),created:Date.now(),sequence:0,unsubscribe:null};this.device=device;
       try {
         const deadline=Date.now()+10000;
         while(!device.connectionId&&Date.now()<deadline)await this.read(device,deadline-Date.now(),snapshot);
         if(!device.connectionId)throw Error('SPOTIFY_DEALER_TIMEOUT');const connectionId=device.connectionId;this.check(snapshot);
         const observer={member_type:'CONNECT_STATE',device:{device_info:{capabilities:{can_be_player:false,hidden:true,needs_full_player_state:true}}}};
-        try{await this.auth.json(device.webgate+'/connect-state/v1/devices/hobs_'+device.deviceId.slice(0,35),{method:'PUT',headers:{'Content-Type':'application/json','X-Spotify-Connection-Id':connectionId},body:JSON.stringify(observer)},snapshot);}catch(error){this.check(snapshot);}
         const payload={device:{brand:'SpotifyHarmonyGeneric',capabilities:{change_volume:true,enable_play_token:true,supports_file_media_type:true,play_token_lost_behavior:'pause',disable_connect:false,audio_podcasts:true,manifest_formats:['file_ids_mp3','file_urls_mp3','file_ids_mp4','file_ids_mp4_dual'],supports_preferred_media_type:true,supports_playback_offsets:true,supports_playback_speed:true},device_id:device.deviceId,device_type:'computer',metadata:{},model:'harmony-4.72.0-web-player',name:'Spotify Web Player',platform_name:PLATFORM,platform_identifier:PLATFORM,is_group:false,correlation_id:randomId(),client_version:SDK},outro_endcontent_snooping:false,connection_id:connectionId,client_version:SDK,volume:65535};
-        const response=await this.post('/track-playback/v1/devices',payload,snapshot);this.check(snapshot);device.sequence=Number(response.initial_seq_num)||0;return device;
+        const [obsCluster,response]=await Promise.all([
+          this.auth.json(device.webgate+'/connect-state/v1/devices/hobs_'+device.deviceId.slice(0,35),{method:'PUT',headers:{'Content-Type':'application/json','X-Spotify-Connection-Id':connectionId},body:JSON.stringify(observer)},snapshot).catch(error=>{this.check(snapshot);return null;}),
+          this.post('/track-playback/v1/devices',payload,snapshot)
+        ]);
+        this.check(snapshot);
+        if(obsCluster){
+          const obsQueue=clusterQueue(obsCluster,{allowSparse:true});
+          if(obsQueue){this.lastClusterPushAt=Date.now();this.cacheQueue({...obsQueue,webgate:device.webgate},snapshot,{preview:true});}
+        }
+        device.sequence=Number(response.initial_seq_num)||0;return device;
       }catch(error){if(this.device===device)await this.closeDevice();throw error;}
     })();this.openPromise=promise;
     try{return await promise;}finally{if(this.openPromise===promise)this.openPromise=null;}
@@ -166,8 +195,11 @@ export class SpotifyWebPlayer {
     }
     this.check(snapshot);
     if(message.connectionId)device.connectionId=message.connectionId;
-    if(message.cluster){const queue=clusterQueue(message.cluster,{allowSparse:true});if(queue)this.cacheQueue({...queue,webgate:device.webgate},snapshot,{preview:true});}
-    if(message.command){this.commands.push(message.command);while(this.commands.length>16)this.commands.shift();}
+    if(message.cluster){
+      if(message.cluster.active_device_id){this.activeDeviceId=message.cluster.active_device_id;this.activeDeviceAt=Date.now();}
+      const queue=clusterQueue(message.cluster,{allowSparse:true});if(queue){this.lastClusterPushAt=Date.now();this.cacheQueue({...queue,webgate:device.webgate},snapshot,{preview:true});}
+    }
+    if(message.command){this.commands.push(message.command);while(this.commands.length>32)this.commands.shift();}
     return true;
   }
   async waitCommand(snapshot) {
@@ -175,44 +207,74 @@ export class SpotifyWebPlayer {
     while(!this.commands.length&&Date.now()<deadline)await this.read(this.device,deadline-Date.now(),snapshot);
     if(!this.commands.length)throw Error('SPOTIFY_DEALER_TIMEOUT');return this.commands.shift();
   }
-  async requestState(item,snapshot,contextUri) {
+  async requestState(item,snapshot,contextUri,{isSuperseded}={}) {
+    if(isSuperseded?.())throw Error('SPOTIFY_SUPERSEDED');
     const device=await this.open(snapshot),id=playbackTrackId(item);if(!id)throw Error('SPOTIFY_TRACK_REQUIRED');
-    const cluster=await this.readConnectCluster(snapshot);
-    if(cluster.active_device_id!==device.deviceId&&isPlaylistContext(cluster.player_state?.context_uri??cluster.player_state?.context?.uri)){
-      throw Error('SPOTIFY_PLAYLIST_ACTIVE');
+    if(!(this.activeDeviceId===device.deviceId&&Date.now()-this.activeDeviceAt<5000)){
+      const cluster=await this.readConnectCluster(snapshot);
+      if(cluster.active_device_id){this.activeDeviceId=cluster.active_device_id;this.activeDeviceAt=Date.now();}
+      if(cluster.active_device_id!==device.deviceId&&isPlaylistContext(cluster.player_state?.context_uri??cluster.player_state?.context?.uri)){
+        throw Error('SPOTIFY_PLAYLIST_ACTIVE');
+      }
     }
     const uri='spotify:track:'+id;
     const contexts=isPlaylistContext(contextUri)?[contextUri]:[contextUri,uri,'spotify:station:track:'+id].filter((v,i,all)=>v&&all.indexOf(v)===i);
+    this.commands.length=0;
     for(const context of contexts) {
+      if(isSuperseded?.())throw Error('SPOTIFY_SUPERSEDED');
+      const active=this.device??device;
       try {
-        await this.post('/connect-state/v1/player/command/from/'+device.deviceId+'/to/'+device.deviceId,
+        await this.post('/connect-state/v1/player/command/from/'+active.deviceId+'/to/'+active.deviceId,
           {command:{endpoint:'play',context:{uri:context,url:'context://'+context},play_origin:{feature_identifier:'web-player',feature_version:SDK},options:{license:'',skip_to:{track_uri:uri},initially_paused:false},logging_params:{page_instance_ids:[],interaction_ids:[],command_id:randomId()}}},snapshot);
         let command=await this.waitCommand(snapshot);this.check(snapshot);
-        for(let n=0;n<8;n++) {
+        for(let n=0;n<32;n++) {
+          if(isSuperseded?.())throw Error('SPOTIFY_SUPERSEDED');
           const parsed=stateMachineQueue(command.state_machine,command.state_ref,{allowSparse:true});
-          if(parsed&&entityId(parsed.tracks[0].id)===id)return parsed;
+          if(parsed&&entityId(parsed.tracks[0].id)===id){
+            this.activeDeviceId=active.deviceId;this.activeDeviceAt=Date.now();
+            this.cacheQueue({...parsed,webgate:active.webgate},snapshot,{preview:true});
+            return parsed;
+          }
           command=await this.waitCommand(snapshot);this.check(snapshot);
         }
-      }catch(error){this.check(snapshot);if(error.message==='SPOTIFY_DEALER_CLOSED')throw error;if(error.message==='SPOTIFY_HTTP_429'){this.blockedUntil=Date.now()+120000;throw error;}}
+      }catch(error){this.check(snapshot);if(['SPOTIFY_SUPERSEDED','SPOTIFY_DEALER_CLOSED','SPOTIFY_HTTP_429','ACCOUNT_CHANGED','PLUGIN_STOPPED'].includes(error.message))throw error;}
     }throw Error('SPOTIFY_PLAYBACK_STATE_UNAVAILABLE');
   }
   async hydrateQueue(queueObj,snapshot) {
     if(!queueObj)return null;
-    if(queueObj.webgate){
-      const ids=[...new Set(queueObj.tracks.filter(item=>item._sparse||!item.artist).map(item=>entityId(item.id)))];
-      const byId=new Map();
-      for(let offset=0;offset<ids.length;offset+=6){
-        const batch=ids.slice(offset,offset+6);
+    if(!queueObj.tracks.some(item=>item._sparse||!item.artist))return queueObj;
+    const byId=new Map();
+    const missing=[];
+    for(const item of queueObj.tracks){
+      if(!item._sparse&&item.artist)continue;
+      const id=entityId(item.id);
+      if(!id)continue;
+      const cached=this.queueMetadata.get(id);
+      if(cached)byId.set(id,cached);
+      else if(!missing.includes(id))missing.push(id);
+    }
+    if(missing.length&&typeof this.catalog?.hydrate==='function'){
+      try {
+        const hydrated=await this.catalog.hydrate(missing.map(id=>({uri:'spotify:track:'+id})),snapshot);
+        this.check(snapshot);
+        for(const item of hydrated){
+          const id=entityId(item.id);
+          if(id){
+            byId.set(id,item);
+            this.queueMetadata.set(id,item);
+            if(this.queueMetadata.size>1000)this.queueMetadata.delete(this.queueMetadata.keys().next().value);
+          }
+        }
+      }catch(error){this.check(snapshot);}
+    }
+    const stillMissing=missing.filter(id=>!byId.has(id));
+    if(stillMissing.length&&queueObj.webgate){
+      for(let offset=0;offset<stillMissing.length;offset+=6){
+        const batch=stillMissing.slice(offset,offset+6);
         const results=await Promise.all(batch.map(id=>this.readQueueMetadata(id,queueObj.webgate,snapshot)));
         results.forEach((item,i)=>{if(item)byId.set(batch[i],item);});
       }
-      const tracks=queueObj.tracks.map(item=>byId.get(entityId(item.id))??item);
-      return tracks.some(item=>item._sparse)?null:{...queueObj,tracks};
     }
-    if(!queueObj.tracks.some(item=>item._sparse||!item.artist))return queueObj;
-    if(!this.catalog?.hydrate)return queueObj.tracks.every(item=>!item._sparse)?queueObj:null;
-    const hydrated=await this.catalog.hydrate(queueObj.tracks,snapshot);this.check(snapshot);
-    const byId=new Map(hydrated.map(item=>[entityId(item.id),item]));
     const resolved=queueObj.tracks.map(item=>{
       const full=byId.get(entityId(item.id));
       if(item._sparse)return full??null;
@@ -246,7 +308,7 @@ export class SpotifyWebPlayer {
     this.check(snapshot);
     const host=endpoints.spclient?.[0];
     if(typeof host!=='string'||!/^[-a-z0-9.]+\.spotify\.com(?::443)?$/i.test(host))throw Error('INVALID_SPOTIFY_ENDPOINT');
-    return this.connectWebgate='https://'+host;
+    return this.connectWebgate='https://'+host.replace(/:443$/,'');
   }
   async readConnectCluster(snapshot) {
     const webgate=await this.connectEndpoint(snapshot);
@@ -260,26 +322,39 @@ export class SpotifyWebPlayer {
     return this.queueCache={...queue,revision:snapshot.revision,at:Date.now()};
   }
   async fetchQueue(snapshot,expectedId) {
+    if(Date.now()<this.blockedUntil){
+      return (expectedId&&this.queueCache?.revision===snapshot.revision&&entityId(this.queueCache.tracks[0]?.id)===expectedId)?this.queueCache:null;
+    }
     const cluster=await this.readConnectCluster(snapshot).catch(()=>{this.check(snapshot);return null;});
+    if(cluster?.active_device_id){this.activeDeviceId=cluster.active_device_id;this.activeDeviceAt=Date.now();}
     const remoteTrackId=machineTrackId(cluster?.player_state?.track);
-    if(expectedId&&remoteTrackId&&remoteTrackId!==expectedId){this.queueCache=null;return null;}
+    if(expectedId&&remoteTrackId&&remoteTrackId!==expectedId){
+      const propagating=this.current&&entityId(this.current.trackUri)===expectedId&&Date.now()-this.current.startedAtMs<6000;
+      if(propagating&&this.queueCache?.revision===snapshot.revision&&entityId(this.queueCache.tracks[0]?.id)===expectedId)return this.queueCache;
+      this.queueCache=null;return null;
+    }
     const queue=clusterQueue(cluster,{allowSparse:true});
     if(queue){
       const webgate=await this.connectEndpoint(snapshot);
       return this.cacheQueue({...queue,webgate},snapshot,{preview:true});
     }
-    const response=await this.auth.rest('/me/player/queue',{},snapshot).catch(()=>{this.check(snapshot);return null;});
-    if(response?.currently_playing===null){
-      this.queueCache=null;
-      return null;
+    if(!this.auth.isRestBackedOff?.()){
+      const response=await this.auth.rest('/me/player/queue',{},snapshot).catch(()=>{this.check(snapshot);return null;});
+      if(response?.currently_playing===null){
+        this.queueCache=null;
+        return null;
+      }
+      const remoteId=playbackTrackId(response?.currently_playing);
+      if(expectedId&&remoteId&&remoteId!==expectedId){
+        this.queueCache=null;
+        return null;
+      }
+      const full=webApiQueue(response);
+      if(full)return this.cacheQueue(full,snapshot);
     }
-    const remoteId=playbackTrackId(response?.currently_playing);
-    if(expectedId&&remoteId&&remoteId!==expectedId){
-      this.queueCache=null;
-      return null;
-    }
-    const full=webApiQueue(response);
-    return full?this.cacheQueue(full,snapshot):null;
+    const propagating=expectedId&&this.current&&entityId(this.current.trackUri)===expectedId&&Date.now()-this.current.startedAtMs<6000;
+    if(propagating&&this.queueCache?.revision===snapshot.revision&&entityId(this.queueCache.tracks[0]?.id)===expectedId)return this.queueCache;
+    return null;
   }
   async resolveTrack(item,identity) {
     if(playbackTrackId(item))return item;
@@ -314,22 +389,26 @@ export class SpotifyWebPlayer {
       current.deviceId=device.deviceId;
     }
     const payload=statePayload(current,data,++device.sequence);
-    const response=await this.post('/track-playback/v1/devices/'+device.deviceId+'/state',payload,snapshot,'PUT');this.check(snapshot);
+    const response=await this.post('/track-playback/v1/devices/'+device.deviceId+'/state',payload,snapshot,'PUT',{keepDeviceOnConflict:data.source==='track_data_finalized'});this.check(snapshot);
     const parsed=stateMachineQueue(response.state_machine,response.updated_state_ref,{allowSparse:true});
     if(parsed&&entityId(parsed.tracks[0].id)===entityId(current.trackUri)){
       current.stateMachineId=parsed.stateMachineId;current.stateId=parsed.stateId;current.playbackId=parsed.playbackId??current.playbackId;
+      this.cacheQueue({...parsed,webgate:device.webgate},snapshot,{preview:true});
     }
   }
   async batch(events,snapshot) {
     const webgate=this.device?.webgate??'https://gew1-spclient.spotify.com';
     try{await this.auth.auth(webgate+'/melody/v1/msg/batch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client_version:'0.0.0',platform:PLATFORM,sdk_id:SDK,messages:events})},snapshot);}
-    catch(error){if(error.message==='SPOTIFY_HTTP_429')this.blockedUntil=Date.now()+120000;throw error;}
+    catch(error){if(error.message==='SPOTIFY_HTTP_429')this.blockedUntil=Date.now()+45000;throw error;}
   }
-  async begin(item,playback,snapshot,occurrence) {
+  async begin(item,playback,snapshot,occurrence,{isSuperseded}={}) {
+    if(isSuperseded?.())return;
     const resolved=await this.resolveTrack(item,{canonicalId:item.id,isrc:item.extras?.isrc});this.check(snapshot);
+    if(isSuperseded?.())return;
     const id=playbackTrackId(resolved);if(!id)return;
     const contextUri=item.extras?.['spotify.contextUri'];
-    const state=await this.requestState(resolved,snapshot,contextUri);this.check(snapshot);
+    const state=await this.requestState(resolved,snapshot,contextUri,{isSuperseded});this.check(snapshot);
+    if(isSuperseded?.())return;
     const now=Date.now();this.lastSessionTime=Math.max(now,this.lastSessionTime+1);const initialPos=Math.max(0,Number(playback.position)||0);
     const current={trackUri:'spotify:track:'+id,hostTrackId:item.id,occurrence,
       stateMachineId:state.stateMachineId,stateId:state.stateId,playbackId:state.playbackId??randomId(),sessionId:String(this.lastSessionTime),correlationId:randomId(),startedAtMs:now,durationMs:state.durationMs||resolved.duration,
@@ -338,22 +417,26 @@ export class SpotifyWebPlayer {
     try {
       await this.reportState({position:current.lastPosition,previousPosition:0,paused:!playback.playing,source:'before_track_load',stats:false},snapshot);
       await this.batch(historyEvents(current,'start'),snapshot);
+      if(isSuperseded?.())return;
       await this.reportState({position:current.lastPosition,previousPosition:current.lastPosition,paused:!playback.playing,source:'started_playing',stats:false},snapshot);
     } catch(error) {
       if(this.current===current)this.current=null;
       throw error;
     }
   }
-  async finish(snapshot) {
+  async finish(snapshot,{updateDeviceState=true}={}) {
     const current=this.current;if(!current||current.finalized)return;this.check(snapshot);current.finalized=true;
     const position=Math.min(current.durationMs,Math.max(0,current.lastPosition));
-    try{await this.batch(historyEvents(current,'finalize',current.playedMs,'',position),snapshot);await this.reportState({position,previousPosition:position,paused:true,source:'track_data_finalized',stats:true},snapshot);}finally{if(this.current===current)this.current=null;}
+    try{
+      await this.batch(historyEvents(current,'finalize',current.playedMs,'',position),snapshot);
+      if(updateDeviceState)await this.reportState({position,previousPosition:position,paused:true,source:'track_data_finalized',stats:true},snapshot);
+    }finally{if(this.current===current)this.current=null;}
   }
-  async observe(playback) {
+  async observe(playback,{isSuperseded}={}) {
     if(this.stopped||!this.auth.cookie)return;
     const snapshot=this.auth.snapshot();this.check(snapshot);
     if(this.device) {
-      try{for(let n=0;n<32;n++){if(!await this.read(this.device,0,snapshot))break;}}
+      try{for(let n=0;n<128;n++){if(!await this.read(this.device,0,snapshot))break;}}
       catch(error){if(error.message!=='SPOTIFY_DEALER_CLOSED')throw error;}
     }
     const enabled=await this.host.settings.get('historyEnabled');this.check(snapshot);if(!enabled){if(this.current){this.current=null;await this.closeDevice();}return;}
@@ -368,11 +451,19 @@ export class SpotifyWebPlayer {
     } else {
       this.pendingObservation=null;
     }
-    if(this.current&&(this.current.hostTrackId!==item.id||(explicitOccurrence!=null&&this.current.occurrence!==explicitOccurrence&&!this.current.occurrence.startsWith('track:'))))await this.finish(snapshot);
+    if(this.current&&(this.current.hostTrackId!==item.id||(explicitOccurrence!=null&&this.current.occurrence!==explicitOccurrence&&!this.current.occurrence.startsWith('track:')))){
+      try{await this.finish(snapshot,{updateDeviceState:!playback.playing});}
+      catch(error){this.check(snapshot);if(this.current?.finalized)this.current=null;}
+    }
     if(!this.current){
       if(playback.playing&&this.protectedOccurrence!==occurrence){
-        try{await this.begin(item,playback,snapshot,occurrence);}
-        catch(error){if(error.message!=='SPOTIFY_PLAYLIST_ACTIVE')throw error;this.protectedOccurrence=occurrence;}
+        if(isSuperseded?.())return;
+        try{await this.begin(item,playback,snapshot,occurrence,{isSuperseded});}
+        catch(error){
+          if(error.message==='SPOTIFY_SUPERSEDED')return;
+          if(error.message!=='SPOTIFY_PLAYLIST_ACTIVE')throw error;
+          this.protectedOccurrence=occurrence;
+        }
       }
       return;
     }
@@ -388,9 +479,9 @@ export class SpotifyWebPlayer {
     if(!current.reported&&current.durationMs>=30000&&current.playedMs>=threshold){await this.reportState({position,previousPosition:position,paused:!playback.playing,source:'played_threshold_reached',stats:false},snapshot);current.reported=true;}
   }
   async closeDevice() {
-    const device=this.device;this.device=null;this.commands=[];
+    const device=this.device;this.device=null;this.commands=[];this.activeDeviceId=null;this.activeDeviceAt=0;
     if(device){device.unsubscribe?.();try{await this.host.socket.close(device.id);}catch{}}
   }
-  async reset() {this.current=null;this.queueCache=null;this.queueMetadata.clear();this.connectWebgate=null;this.blockedUntil=0;this.pendingObservation=null;this.protectedOccurrence=null;this.resolvedCache.clear();await this.closeDevice();}
+  async reset() {this.current=null;this.queueCache=null;this.queueMetadata.clear();this.connectWebgate=null;this.dealerUrl=null;this.lastClusterPushAt=0;this.blockedUntil=0;this.pendingObservation=null;this.protectedOccurrence=null;this.resolvedCache.clear();await this.closeDevice();}
   async stop() {this.stopped=true;await this.reset();}
 }

@@ -14,7 +14,13 @@ import dev.metrofuse.spotify.legacy.MediaMetadata
 import dev.metrofuse.spotify.legacy.SongItem
 import dev.metrofuse.spotify.legacy.SpotifyCanvasClient
 import dev.metrofuse.spotify.legacy.SpotifyHomeFeedParser
+import dev.metrofuse.spotify.legacy.SpotifyListeningHistoryManager
 import dev.metrofuse.spotify.legacy.normalizeSpotifyCookieInput
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.*
@@ -419,5 +425,164 @@ class SpotifyProtocolTest {
         assertNotEquals(value, replay)
         assertNotEquals(value.hashCode(), replay.hashCode())
         assertNotNull(PlaybackState::class.java.methods.firstOrNull { it.name == "copy" && it.parameterCount == 4 })
+    }
+
+    @Test fun connectMarkersAreSkippedWhileMultiArtistAndAutoplayFallbackSurvive() = runBlocking {
+        SpotifyCanvasClient.resetAccountState()
+        val clusterWithMarkers =
+            buildJsonObject {
+                put(
+                    "player_state",
+                    buildJsonObject {
+                        put(
+                            "track",
+                            buildJsonObject {
+                                put("uri", "spotify:track:$first")
+                                put(
+                                    "metadata",
+                                    buildJsonObject {
+                                        put("name", "Trance")
+                                        put("artist_name", "Metro Boomin")
+                                        put("artist_uri", "spotify:artist:$first")
+                                        put("artist_name:1", "Travis Scott")
+                                        put("artist_uri:1", "spotify:artist:$second")
+                                        put("image_url", "https://i.scdn.co/image/fixture")
+                                        put("duration", "194000")
+                                    },
+                                )
+                            },
+                        )
+                        put(
+                            "next_tracks",
+                            buildJsonArray {
+                                add(track(second))
+                                add(buildJsonObject { put("uri", "spotify:meta:page:1") })
+                                add(buildJsonObject { put("uri", "spotify:delimiter") })
+                            },
+                        )
+                    },
+                )
+            }
+        assertTrue(SpotifyCanvasClient.cacheSpotifyConnectClusterQueue(clusterWithMarkers, first))
+        val cached = assertNotNull(SpotifyCanvasClient.cachedWebPlayerQueue(first))
+        assertEquals(listOf(second), cached.map { it.id.substringAfterLast(':') })
+        val currentAsSong =
+            SpotifyCanvasClient.cacheSpotifyConnectClusterQueue(
+                buildJsonObject {
+                    put(
+                        "player_state",
+                        buildJsonObject {
+                            put("track", track(second))
+                            put("next_tracks", buildJsonArray { add(clusterWithMarkers.getValue("player_state").jsonObject.getValue("track")) })
+                        },
+                    )
+                },
+                second,
+            )
+        assertTrue(currentAsSong)
+        val multi = assertNotNull(SpotifyCanvasClient.cachedWebPlayerQueue(second)).single()
+        assertEquals(listOf("Metro Boomin", "Travis Scott"), multi.artists.map { it.name })
+        SpotifyCanvasClient.resetAccountState()
+    }
+
+    @Test fun homeFeedParserExtractsTransformedLabelAndAttributeArtwork() {
+        val home =
+            Json.parseToJsonElement(
+                """
+                {
+                  "data": {
+                    "home": {
+                      "sectionContainer": {
+                        "sections": {
+                          "items": [
+                            {
+                              "data": {
+                                "__typename": "HomeGenericSectionData",
+                                "title": { "transformedLabel": "Popular radio" }
+                              },
+                              "sectionItems": {
+                                "items": [
+                                  {
+                                    "data": { "__typename": "HomeRecsItemData" },
+                                    "content": {
+                                      "__typename": "PlaylistResponseWrapper",
+                                      "data": {
+                                        "__typename": "Playlist",
+                                        "uri": "spotify:playlist:$first",
+                                        "name": "Daily Mix",
+                                        "attributes": [
+                                          { "key": "image_url", "value": "https://pickasso.spotifycdn.com/image/fixture" }
+                                        ]
+                                      }
+                                    }
+                                  }
+                                ]
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+                """.trimIndent(),
+            ).jsonObject
+        val shelves = SpotifyHomeFeedParser.parse(home).shelves()
+        assertEquals(1, shelves.size)
+        assertEquals("Popular radio", shelves.single().title)
+        val pl = assertNotNull(shelves.single().items.single().playlist)
+        assertEquals("spotify:playlist:$first", pl.id)
+        assertEquals("https://pickasso.spotifycdn.com/image/fixture", pl.artwork)
+    }
+
+    @Test fun dealerCommandQueueCancelsWaitersAndDrainsStaleCommands() = runBlocking {
+        val queue = SpotifyCanvasClient.SpotifyDealerCommandQueue()
+        val waiter1 = queue.nextCommand()
+        waiter1.cancel()
+        queue.cancelWaiter(waiter1)
+        val cmd1 = buildJsonObject { put("id", "cmd1") }
+        queue.offer(cmd1)
+        assertEquals("cmd1", assertNotNull(queue.nextCommand().await())["id"]?.jsonPrimitive?.content)
+
+        queue.offer(buildJsonObject { put("id", "stale1") })
+        queue.offer(buildJsonObject { put("id", "stale2") })
+        queue.drain()
+        val cmd3 = buildJsonObject { put("id", "cmd3") }
+        queue.offer(cmd3)
+        assertEquals("cmd3", assertNotNull(queue.nextCommand().await())["id"]?.jsonPrimitive?.content)
+        queue.close()
+    }
+
+    @Test fun listeningHistoryManagerDebouncesRapidSkipsWithoutFinalizingUnstartedTracks() = runBlocking {
+        val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        var cookieReads = 0
+        val manager =
+            SpotifyListeningHistoryManager(
+                scope = scope,
+                cookieProvider = {
+                    cookieReads++
+                    delay(25)
+                    null
+                },
+                startDebounceMs = 50L,
+            )
+        try {
+            repeat(10) { idx ->
+                val trackId = (idx + 1).toString().padStart(22, '0')
+                manager.onSongStart(
+                    metadata = MediaMetadata("spotify:track:$trackId", "Track $idx", artists = listOf(Artist("Artist")), duration = 180),
+                    duration = 180_000L,
+                    newOccurrence = true,
+                )
+                delay(5)
+            }
+            delay(150)
+            // First track started before rapidSkip triggered, then only the settled final track ran after debounce.
+            assertTrue(cookieReads <= 3, "Expected coalesced cookie reads during rapid skip burst, got $cookieReads")
+            manager.onSongStop()
+        } finally {
+            manager.destroy()
+            scope.cancel()
+        }
     }
 }
