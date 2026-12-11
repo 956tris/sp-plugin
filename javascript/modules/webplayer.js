@@ -31,6 +31,14 @@ export function isPlaylistContext(uri) {
 export function isProtectedQueueContext(uri) {
   return isPlaylistContext(uri)||(typeof uri==='string'&&/^(?:metrofuse:[^:]+:)?(?:spotify:)?album:.+$/i.test(uri.trim()));
 }
+export function isExternalPlaylistPlaying(cluster,deviceId) {
+  const activeId=cluster?.active_device_id;
+  if(typeof activeId!=='string'||!activeId.trim()||activeId===deviceId)return false;
+  if(cluster?.devices&&typeof cluster.devices==='object'&&!Object.hasOwn(cluster.devices,activeId))return false;
+  const state=cluster?.player_state;
+  if(!state||state.is_paused===true||state.is_playing===false)return false;
+  return isPlaylistContext(state.context_uri??state.context?.uri);
+}
 
 function playbackTrackId(item) {
   const id=item?.id;
@@ -216,14 +224,19 @@ export class SpotifyWebPlayer {
     const device=await this.open(snapshot),id=playbackTrackId(item);if(!id)throw Error('SPOTIFY_TRACK_REQUIRED');
     if(!(this.activeDeviceId===device.deviceId&&!isPlaylistContext(this.activeContextUri)&&Date.now()-this.activeDeviceAt<5000)){
       const cluster=await this.readConnectCluster(snapshot);
-      if(cluster.active_device_id){this.activeDeviceId=cluster.active_device_id;this.activeDeviceAt=Date.now();}
-      this.activeContextUri=cluster.player_state?.context_uri??cluster.player_state?.context?.uri??null;
-      if(cluster.active_device_id!==device.deviceId&&isPlaylistContext(this.activeContextUri)){
+      this.activeDeviceId=cluster?.active_device_id||null;
+      this.activeDeviceAt=Date.now();
+      this.activeContextUri=cluster?.player_state?.context_uri??cluster?.player_state?.context?.uri??null;
+      if(isExternalPlaylistPlaying(cluster,device.deviceId)){
         throw Error('SPOTIFY_PLAYLIST_ACTIVE');
       }
     }
     const uri='spotify:track:'+id;
-    const contexts=isPlaylistContext(contextUri)?[contextUri]:[contextUri,uri,'spotify:station:track:'+id].filter((v,i,all)=>v&&all.indexOf(v)===i);
+    const isCollectionContext=typeof contextUri==='string'&&/^(?:metrofuse:[^:]+:)?(?:spotify:)?collection(?::.+)?$/i.test(contextUri.trim());
+    const playableContext=isCollectionContext?null:contextUri;
+    const contexts=(playableContext&&isPlaylistContext(playableContext))
+      ?[playableContext]
+      :[playableContext,uri,'spotify:station:track:'+id].filter((v,i,all)=>v&&all.indexOf(v)===i);
     this.commands.length=0;
     for(const context of contexts) {
       if(isSuperseded?.())throw Error('SPOTIFY_SUPERSEDED');

@@ -406,6 +406,72 @@ class SpotifyProtocolTest {
         assertFalse(canImportSpotifyQueue(PlaybackState(track, true, 0, listOf(track, localPlaylistTrack)), listOf(track.id, localPlaylistTrack.id)))
     }
 
+    @Test fun externalSpotifyPlaylistCheckIgnoresStalePausedOrDisconnectedPlaylists() {
+        val plState =
+            buildJsonObject {
+                put("is_playing", true)
+                put("is_paused", false)
+                put("context_uri", "spotify:playlist:$first")
+            }
+        assertFalse(SpotifyCanvasClient.isExternalSpotifyPlaylistPlaying(buildJsonObject { put("player_state", plState) }, "dev"))
+        assertFalse(
+            SpotifyCanvasClient.isExternalSpotifyPlaylistPlaying(
+                buildJsonObject {
+                    put("active_device_id", "")
+                    put("player_state", plState)
+                },
+                "dev",
+            ),
+        )
+        assertFalse(
+            SpotifyCanvasClient.isExternalSpotifyPlaylistPlaying(
+                buildJsonObject {
+                    put("active_device_id", "gone")
+                    put("devices", buildJsonObject { put("other", buildJsonObject {}) })
+                    put("player_state", plState)
+                },
+                "dev",
+            ),
+        )
+        assertFalse(
+            SpotifyCanvasClient.isExternalSpotifyPlaylistPlaying(
+                buildJsonObject {
+                    put("active_device_id", "other")
+                    put("devices", buildJsonObject { put("other", buildJsonObject {}) })
+                    put(
+                        "player_state",
+                        buildJsonObject {
+                            put("is_playing", true)
+                            put("is_paused", true)
+                            put("context_uri", "spotify:playlist:$first")
+                        },
+                    )
+                },
+                "dev",
+            ),
+        )
+        assertFalse(
+            SpotifyCanvasClient.isExternalSpotifyPlaylistPlaying(
+                buildJsonObject {
+                    put("active_device_id", "dev")
+                    put("devices", buildJsonObject { put("dev", buildJsonObject {}) })
+                    put("player_state", plState)
+                },
+                "dev",
+            ),
+        )
+        assertTrue(
+            SpotifyCanvasClient.isExternalSpotifyPlaylistPlaying(
+                buildJsonObject {
+                    put("active_device_id", "other")
+                    put("devices", buildJsonObject { put("other", buildJsonObject {}) })
+                    put("player_state", plState)
+                },
+                "dev",
+            ),
+        )
+    }
+
     @Test fun binaryQueueMetadataDecodesDurationArtistAndExplicitFlag() {
         val track = byteArrayOf(
             0x12, 0x04, 'S'.code.toByte(), 'o'.code.toByte(), 'n'.code.toByte(), 'g'.code.toByte(),

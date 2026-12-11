@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {utf8,text,base64,unbase64,sha1,hmacSha1,totp,protoBytes,protoString,protobuf,varint} from '../javascript/modules/encoding.js';
 import {cookieInput,SpotifySession,webLogin} from '../javascript/modules/account.js';
 import {track,album,artist,playlist,entityId,matchTrack,homeShelves,parseCanvas,usableCanvas,lyrics,SpotifyCatalog} from '../javascript/modules/catalog.js';
-import {stateMachineQueue,clusterQueue,machineTrack,dealerMessage,statePayload,historyEvents,isPlaylistContext,isProtectedQueueContext,SpotifyWebPlayer} from '../javascript/modules/webplayer.js';
+import {stateMachineQueue,clusterQueue,machineTrack,dealerMessage,statePayload,historyEvents,isPlaylistContext,isProtectedQueueContext,isExternalPlaylistPlaying,SpotifyWebPlayer} from '../javascript/modules/webplayer.js';
 const ID='0000000000000000000001',OTHER='0000000000000000000002',URI='spotify:track:'+ID;
 const raw=(id=ID)=>({id,name:'One',artists:[{id:OTHER,name:'Artist'}],album:{id:OTHER,name:'Album',images:[{url:'https://i.scdn.co/image/cover'}]},duration_ms:180000,external_ids:{isrc:'USAAA0000001'},explicit:true});
 const hex=bytes=>bytes.map(x=>x.toString(16).padStart(2,'0')).join('');
@@ -681,4 +681,25 @@ test('queue sync never overrides playlists, Liked Songs, albums, empty queues, o
   } finally {
     await globalThis.plugin.dispose();
   }
+});
+
+test('stale or paused Connect playlists do not block playback and Liked Songs fall back to track context', async () => {
+  const plUri = 'spotify:playlist:' + OTHER;
+  assert.equal(isExternalPlaylistPlaying({ player_state: { is_playing: true, context_uri: plUri } }, 'dev'), false);
+  assert.equal(isExternalPlaylistPlaying({ active_device_id: '', player_state: { is_playing: true, context_uri: plUri } }, 'dev'), false);
+  assert.equal(isExternalPlaylistPlaying({ active_device_id: 'gone', devices: { other: {} }, player_state: { is_playing: true, context_uri: plUri } }, 'dev'), false);
+  assert.equal(isExternalPlaylistPlaying({ active_device_id: 'other', devices: { other: {} }, player_state: { is_playing: true, is_paused: true, context_uri: plUri } }, 'dev'), false);
+  assert.equal(isExternalPlaylistPlaying({ active_device_id: 'other', devices: { other: {} }, player_state: { is_playing: false, context_uri: plUri } }, 'dev'), false);
+  assert.equal(isExternalPlaylistPlaying({ active_device_id: 'dev', devices: { dev: {} }, player_state: { is_playing: true, context_uri: plUri } }, 'dev'), false);
+  assert.equal(isExternalPlaylistPlaying({ active_device_id: 'other', devices: { other: {} }, player_state: { is_playing: true, is_paused: false, context_uri: plUri } }, 'dev'), true);
+
+  const session = ready(() => assert.fail('Unexpected HTTP request'));
+  const player = new SpotifyWebPlayer(session, {});
+  const commands = [];
+  player.open = async () => ({ deviceId: 'dev', webgate: 'https://spclient.spotify.com' });
+  player.readConnectCluster = async () => ({ active_device_id: '', devices: {}, player_state: { is_playing: false, is_paused: true, context_uri: plUri } });
+  player.post = async (_path, body) => { commands.push(body.command.context.uri); };
+  player.waitCommand = async () => ({ state_machine: machine, state_ref: { state_index: 0 } });
+  await player.requestState(track(raw()), session.snapshot(), 'spotify:collection:tracks');
+  assert.deepEqual(commands, [URI]);
 });
