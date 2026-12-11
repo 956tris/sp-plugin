@@ -340,6 +340,9 @@ object SpotifyCanvasClient {
     private const val SPOTIFY_HOME_GRAPHQL_HASH =
         "d62af2714f2623c923cc9eeca4b9545b4363abaa9188a9e94e2b63b823419a2c"
     private const val GRAPH_PLAYLIST_PAGE_SIZE = 100
+    private const val GRAPH_PLAYLIST_FETCH_PAGE_SIZE = 500
+    private const val GRAPH_PLAYLIST_CONCURRENCY = 6
+    private const val GRAPH_SAVED_TRACKS_PAGE_SIZE = 250
     private const val SPOTIFY_FETCH_PLAYLIST_METADATA_HASH =
         "9d10e82a075b6d371a5a8161fc8b1b802ca55971d52bb79d127a0251a432c57e"
     private const val SPOTIFY_DECORATE_CONTEXT_TRACKS_HASH =
@@ -456,6 +459,8 @@ object SpotifyCanvasClient {
     private val clientTokenMutex = Mutex()
     private var clientToken: String? = null
     private var clientTokenExpiryMs = 0L
+    @Volatile
+    private var clientTokenFailureUntilMs = 0L
     private var cachedNuanceFetchedAtMs = 0L
     @Volatile
     private var clusterUpdateListener: ((String) -> Unit)? = null
@@ -860,6 +865,7 @@ object SpotifyCanvasClient {
         clientTokenMutex.withLock {
             clientToken = null
             clientTokenExpiryMs = 0
+            clientTokenFailureUntilMs = 0L
         }
         cachedNuance = null
         cachedNuanceFetchedAtMs = 0L
@@ -4638,47 +4644,102 @@ object SpotifyCanvasClient {
         return null
     }
 
-    private suspend fun resolveHomePageFromSpotubeGraphQl(normalizedCookie: String): HomePage {
-        val spTCookie =
-            extractSpotifyCookieValue(normalizedCookie, "sp_t").orEmpty()
-        val timeZone = TimeZone.getDefault().id
-        val root =
-            runCatching {
-                postGraphQl<JsonObject>(
-                    operation = "home",
-                    variables =
-                        buildJsonObject {
-                            put("includeHomeChapterVideoCards", false)
-                            put("homeEndUserIntegration", "INTEGRATION_WEB_PLAYER")
-                            put("timeZone", timeZone)
-                            put("sp_t", spTCookie)
-                            put("facet", "")
-                            put("sectionItemsLimit", SPOTIFY_HOME_GRAPHQL_SECTION_LIMIT)
-                            put("includeEpisodeContentRatingsV2", false)
-                        },
-                    cookie = normalizedCookie,
-                    hashOverride = SPOTIFY_HOME_NEW_GRAPHQL_HASH,
-                    tokenProvider = ::ensureWebToken,
+    private suspend fun resolveHomePageFromSpotubeGraphQl(normalizedCookie: String): HomePage =
+        coroutineScope {
+            val spTCookie =
+                extractSpotifyCookieValue(normalizedCookie, "sp_t").orEmpty()
+            val timeZone = TimeZone.getDefault().id
+            val homeDeferred =
+                async(Dispatchers.IO) {
+                    runCatching {
+                        postGraphQl<JsonObject>(
+                            operation = "home",
+                            variables =
+                                buildJsonObject {
+                                    put("includeHomeChapterVideoCards", false)
+                                    put("homeEndUserIntegration", "INTEGRATION_WEB_PLAYER")
+                                    put("timeZone", timeZone)
+                                    put("sp_t", spTCookie)
+                                    put("facet", "")
+                                    put("sectionItemsLimit", SPOTIFY_HOME_GRAPHQL_SECTION_LIMIT)
+                                    put("includeEpisodeContentRatingsV2", false)
+                                },
+                            cookie = normalizedCookie,
+                            hashOverride = SPOTIFY_HOME_NEW_GRAPHQL_HASH,
+                            tokenProvider = ::ensureWebToken,
+                        )
+                    }.getOrElse {
+                        postGraphQl<JsonObject>(
+                            operation = "home",
+                            variables =
+                                buildJsonObject {
+                                    put("timeZone", timeZone)
+                                    put("sp_t", spTCookie)
+                                    put("facet", "")
+                                    put("sectionItemsLimit", SPOTIFY_HOME_GRAPHQL_SECTION_LIMIT)
+                                },
+                            cookie = normalizedCookie,
+                            hashOverride = SPOTIFY_HOME_GRAPHQL_HASH,
+                            tokenProvider = ::ensureWebToken,
+                        )
+                    }
+                }
+            val quickAccessDeferred =
+                async(Dispatchers.IO) {
+                    withTimeoutOrNull(1_500L) {
+                        runCatching { fetchHomeQuickAccessExtras(normalizedCookie) }.getOrDefault(emptyList())
+                    }.orEmpty()
+                }
+            val recentsDeferred =
+                async(Dispatchers.IO) {
+                    withTimeoutOrNull(1_500L) {
+                        runCatching { resolveRecentlyPlayedFromGraphQl(normalizedCookie, limit = 12) }.getOrDefault(emptyList())
+                    }.orEmpty()
+                }
+            val root = homeDeferred.await()
+            val quickAccessExtras = quickAccessDeferred.await()
+            val recentTracks = recentsDeferred.await()
+            val page =
+                SpotifyHomeFeedParser.parse(
+                    root = root,
+                    quickAccessExtras = quickAccessExtras,
+                    recentTracks = recentTracks,
                 )
-            }.getOrElse {
-                postGraphQl<JsonObject>(
-                    operation = "home",
-                    variables =
-                        buildJsonObject {
-                            put("timeZone", timeZone)
-                            put("sp_t", spTCookie)
-                            put("facet", "")
-                            put("sectionItemsLimit", SPOTIFY_HOME_GRAPHQL_SECTION_LIMIT)
-                        },
-                    cookie = normalizedCookie,
-                    hashOverride = SPOTIFY_HOME_GRAPHQL_HASH,
-                    tokenProvider = ::ensureWebToken,
-                )
-            }
-        val page = SpotifyHomeFeedParser.parse(root)
-        check(page.sections.isNotEmpty()) { "Spotify GraphQL home returned no renderable sections" }
-        return page
-    }
+            check(page.sections.isNotEmpty()) { "Spotify GraphQL home returned no renderable sections" }
+            page
+        }
+
+    private suspend fun fetchHomeQuickAccessExtras(normalizedCookie: String): List<YTItem> =
+        coroutineScope {
+            val playlistsDeferred =
+                async(Dispatchers.IO) {
+                    runCatching {
+                        postGraphQl<JsonObject>(
+                            operation = "libraryV3",
+                            variables = spotifyLibraryV3Variables(filter = "Playlists", offset = 0, limit = 8),
+                            cookie = normalizedCookie,
+                            tokenProvider = ::ensureWebToken,
+                        ).spotifyLibraryV3Items()
+                            .mapNotNull { it.toSpotifyGraphPlaylistItem() }
+                            .withoutLikedSongsDuplicate()
+                    }.getOrDefault(emptyList())
+                }
+            val albumsDeferred =
+                async(Dispatchers.IO) {
+                    runCatching {
+                        postGraphQl<JsonObject>(
+                            operation = "libraryV3",
+                            variables = spotifyLibraryV3Variables(filter = "Albums", offset = 0, limit = 4),
+                            cookie = normalizedCookie,
+                            tokenProvider = ::ensureWebToken,
+                        ).spotifyLibraryV3Items()
+                            .mapNotNull { it.toSpotifyGraphAlbumItem() }
+                    }.getOrDefault(emptyList())
+                }
+            (playlistsDeferred.await() + albumsDeferred.await())
+                .distinctBy { it.id }
+                .take(8)
+        }
 
     private suspend fun resolveHomePageFromCasita(normalizedCookie: String): HomePage {
         runCatching {
@@ -5349,7 +5410,7 @@ object SpotifyCanvasClient {
                 playlistId = normalizedPlaylistId,
                 normalizedCookie = normalizedCookie,
                 offset = offset.coerceAtLeast(0),
-                limit = limit.coerceIn(1, GRAPH_PLAYLIST_PAGE_SIZE),
+                limit = limit.coerceIn(1, GRAPH_PLAYLIST_FETCH_PAGE_SIZE),
             )
         }.onFailure { error ->
             Timber.w(error, "Spotify playlist GraphQL page load failed for %s at %d", normalizedPlaylistId, offset)
@@ -5424,7 +5485,7 @@ object SpotifyCanvasClient {
             postPlaylistMetadataGraphQl(
                 playlistUri = playlistUri,
                 offset = offset.coerceAtLeast(0),
-                limit = limit.coerceIn(1, GRAPH_PLAYLIST_PAGE_SIZE),
+                limit = limit.coerceIn(1, GRAPH_PLAYLIST_FETCH_PAGE_SIZE),
                 cookie = normalizedCookie,
                 tokenProvider = tokenProvider,
             )
@@ -6786,7 +6847,7 @@ object SpotifyCanvasClient {
             postPlaylistMetadataGraphQl(
                 playlistUri = playlistUri,
                 offset = 0,
-                limit = GRAPH_PLAYLIST_PAGE_SIZE,
+                limit = GRAPH_PLAYLIST_FETCH_PAGE_SIZE,
                 cookie = normalizedCookie,
                 tokenProvider = tokenProvider,
             )
@@ -6796,6 +6857,7 @@ object SpotifyCanvasClient {
         val content = playlist.obj("content")
         val firstTrackPage = resolveSpotifyGraphPlaylistTrackPage(content, normalizedCookie, tokenProvider)
         songs += firstTrackPage.songs
+        var processedRawItems = firstTrackPage.rawItemCount
 
         var totalCount =
             content?.spotifyGraphContentTotal()
@@ -6817,8 +6879,9 @@ object SpotifyCanvasClient {
 
         if (totalCount != null && nextOffset != null && nextOffset < totalCount) {
             val targetTotal = minOf(totalCount, PLAYLIST_TRACK_SAFETY_LIMIT)
-            val offsets = generateSequence(nextOffset) { it + GRAPH_PLAYLIST_PAGE_SIZE }.takeWhile { it < targetTotal }.toList()
-            for (batch in offsets.chunked(4)) {
+            val pageStep = firstTrackPage.rawItemCount.coerceIn(1, GRAPH_PLAYLIST_FETCH_PAGE_SIZE)
+            val offsets = generateSequence(nextOffset) { it + pageStep }.takeWhile { it < targetTotal }.toList()
+            for (batch in offsets.chunked(GRAPH_PLAYLIST_CONCURRENCY)) {
                 val pages =
                     coroutineScope {
                         batch.map { requestedOffset ->
@@ -6827,7 +6890,7 @@ object SpotifyCanvasClient {
                                     postPlaylistMetadataGraphQl(
                                         playlistUri = playlistUri,
                                         offset = requestedOffset,
-                                        limit = GRAPH_PLAYLIST_PAGE_SIZE,
+                                        limit = GRAPH_PLAYLIST_FETCH_PAGE_SIZE,
                                         cookie = normalizedCookie,
                                         tokenProvider = tokenProvider,
                                     ).obj("data")?.obj("playlistV2")?.obj("content")?.let { pageContent ->
@@ -6844,17 +6907,19 @@ object SpotifyCanvasClient {
                         break
                     }
                     songs += trackPage.songs
+                    processedRawItems += trackPage.rawItemCount
                 }
                 if (stopped) break
             }
+            nextOffset = null
         } else {
-            while (nextOffset != null && songs.size < PLAYLIST_TRACK_SAFETY_LIMIT) {
+            while (nextOffset != null && processedRawItems < PLAYLIST_TRACK_SAFETY_LIMIT) {
                 val requestedOffset = nextOffset
                 val page =
                     postPlaylistMetadataGraphQl(
                         playlistUri = playlistUri,
                         offset = requestedOffset,
-                        limit = GRAPH_PLAYLIST_PAGE_SIZE,
+                        limit = GRAPH_PLAYLIST_FETCH_PAGE_SIZE,
                         cookie = normalizedCookie,
                         tokenProvider = tokenProvider,
                     )
@@ -6864,6 +6929,7 @@ object SpotifyCanvasClient {
                 if (trackPage.rawItemCount <= 0) break
                 if (trackPage.songs.isEmpty() && trackPage.trackIds.isNotEmpty()) break
                 songs += trackPage.songs
+                processedRawItems += trackPage.rawItemCount
 
                 val pagingInfo = pageContent.obj("pagingInfo")
                 val pageOffset = pagingInfo?.long("offset")?.toInt() ?: requestedOffset
@@ -6880,7 +6946,8 @@ object SpotifyCanvasClient {
                             total = expectedTotal,
                         )
 
-                if (totalCount != null && songs.size >= totalCount) {
+                if (totalCount != null && processedRawItems >= totalCount) {
+                    nextOffset = null
                     break
                 }
             }
@@ -6888,11 +6955,18 @@ object SpotifyCanvasClient {
 
         val graphSongs = songs.toList()
         val expectedTotal = totalCount
+        val graphComplete =
+            graphSongs.isNotEmpty() &&
+                when {
+                    expectedTotal != null -> processedRawItems >= expectedTotal || processedRawItems >= PLAYLIST_TRACK_SAFETY_LIMIT
+                    else -> nextOffset == null && processedRawItems != SPOTIFY_SUSPICIOUS_PLAYLIST_PAGE_SIZE
+                }
         val resolvedSongs =
             if (
+                !graphComplete &&
                 expectedTotal != null &&
-                graphSongs.size < expectedTotal &&
-                graphSongs.size < PLAYLIST_TRACK_SAFETY_LIMIT
+                processedRawItems < expectedTotal &&
+                processedRawItems < PLAYLIST_TRACK_SAFETY_LIMIT
             ) {
                 runCatching {
                     resolvePlaylistTracksFromWebApi(playlistId, normalizedCookie)
@@ -6923,17 +6997,23 @@ object SpotifyCanvasClient {
                 ),
             songs = resolvedSongs,
             continuation =
-                resolvedSongs.size
-                    .takeIf { count ->
-                        count > 0 &&
-                            count < PLAYLIST_TRACK_SAFETY_LIMIT &&
-                            (totalCount == null || count < totalCount)
-                    }?.toString(),
+                if (graphComplete) {
+                    null
+                } else {
+                    resolvedSongs.size
+                        .takeIf { count ->
+                            count > 0 &&
+                                count < PLAYLIST_TRACK_SAFETY_LIMIT &&
+                                (totalCount == null || count < totalCount)
+                        }?.toString()
+                },
+            complete = graphComplete || (expectedTotal != null && resolvedSongs.size >= expectedTotal),
         )
     }
 
-    private fun ExternalPlaylistPage.isCompleteSpotifyPlaylistPage(): Boolean {
+    internal fun ExternalPlaylistPage.isCompleteSpotifyPlaylistPage(): Boolean {
         if (songs.isEmpty()) return false
+        if (complete) return true
         val expectedSongs = playlist.songCountText.spotifySongCount()
         return when {
             isSuspiciousThirtySongSpotifyPlaylistPage() -> false
@@ -6943,10 +7023,11 @@ object SpotifyCanvasClient {
         }
     }
 
-    private fun ExternalPlaylistPage.isSuspiciousThirtySongSpotifyPlaylistPage(): Boolean {
+    internal fun ExternalPlaylistPage.isSuspiciousThirtySongSpotifyPlaylistPage(): Boolean {
+        if (complete) return false
         val expectedSongs = playlist.songCountText.spotifySongCount()
         return songs.size == SPOTIFY_SUSPICIOUS_PLAYLIST_PAGE_SIZE &&
-            (expectedSongs == null || expectedSongs <= SPOTIFY_SUSPICIOUS_PLAYLIST_PAGE_SIZE)
+            (expectedSongs == null || expectedSongs > SPOTIFY_SUSPICIOUS_PLAYLIST_PAGE_SIZE)
     }
 
     private fun String?.spotifySongCount(): Int? {
@@ -7070,13 +7151,13 @@ object SpotifyCanvasClient {
             buildJsonObject {
                 put("uri", playlistUri)
                 put("offset", offset.coerceAtLeast(0))
-                put("limit", limit.coerceIn(1, GRAPH_PLAYLIST_PAGE_SIZE))
-                put("enableWatchFeedEntrypoint", true)
+                put("limit", limit.coerceIn(1, GRAPH_PLAYLIST_FETCH_PAGE_SIZE))
+                put("enableWatchFeedEntrypoint", false)
             }
 
         return runCatching {
             postGraphQl<JsonObject>(
-                operation = "fetchPlaylistMetadata",
+                operation = "fetchPlaylist",
                 variables = variables,
                 cookie = cookie,
                 tokenProvider = tokenProvider,
@@ -7084,7 +7165,7 @@ object SpotifyCanvasClient {
         }.getOrElse { firstError ->
             runCatching {
                 postGraphQl<JsonObject>(
-                    operation = "fetchPlaylistMetadata",
+                    operation = "fetchPlaylist",
                     variables = variables,
                     cookie = cookie,
                     hashOverride = SPOTIFY_FETCH_PLAYLIST_METADATA_HASH,
@@ -8306,40 +8387,90 @@ object SpotifyCanvasClient {
         normalizedCookie: String,
         maxTracks: Int,
     ): Pair<List<SongItem>, Int?> {
-        val songs = mutableListOf<SongItem>()
-        var offset = 0
-        var total: Int? = null
+        val pageLimit = minOf(GRAPH_SAVED_TRACKS_PAGE_SIZE, maxTracks)
+        val firstPage =
+            postGraphQl<JsonObject>(
+                operation = "fetchLibraryTracks",
+                variables =
+                    buildJsonObject {
+                        put("uri", "spotify:collection:tracks")
+                        put("offset", 0)
+                        put("limit", pageLimit)
+                    },
+                cookie = normalizedCookie,
+                tokenProvider = ::ensureWebToken,
+            )
 
-        while (songs.size < maxTracks) {
-            val page =
-                postGraphQl<JsonObject>(
-                    operation = "fetchLibraryTracks",
-                    variables =
-                        buildJsonObject {
-                            put("uri", "spotify:collection:tracks")
-                            put("offset", offset)
-                            put("limit", minOf(50, maxTracks - songs.size))
-                        },
-                    cookie = normalizedCookie,
-                    tokenProvider = ::ensureToken,
-                )
-
-            total = total ?: page.spotifyLibraryTracksTotal()
-            val pageSongs =
-                page
-                    .spotifyLibraryTrackItems()
-                    .mapNotNull { it.toSpotifyInitialStatePlaylistSong() }
-
-            if (pageSongs.isEmpty()) break
-
-            songs += pageSongs
-            offset += pageSongs.size
-
-            val expectedTotal = total
-            if (expectedTotal != null && offset >= expectedTotal) break
+        val total = firstPage.spotifyLibraryTracksTotal()
+        val firstRawItems = firstPage.spotifyLibraryTrackItems()
+        val songs =
+            firstRawItems
+                .mapNotNull { it.toSpotifyInitialStatePlaylistSong() }
+                .toMutableList()
+        if (firstRawItems.isEmpty() || songs.size >= maxTracks) {
+            return songs.distinctBy { it.id } to total
         }
 
-        return songs.distinctBy { it.id } to total
+        val targetTotal = total?.let { minOf(it, maxTracks) }
+        val step = firstRawItems.size.coerceIn(1, pageLimit)
+        if (targetTotal != null && step < targetTotal) {
+            val offsets = generateSequence(step) { it + step }.takeWhile { it < targetTotal }.toList()
+            for (batch in offsets.chunked(GRAPH_PLAYLIST_CONCURRENCY)) {
+                val pages =
+                    coroutineScope {
+                        batch.map { requestedOffset ->
+                            async(Dispatchers.IO) {
+                                runCatching {
+                                    postGraphQl<JsonObject>(
+                                        operation = "fetchLibraryTracks",
+                                        variables =
+                                            buildJsonObject {
+                                                put("uri", "spotify:collection:tracks")
+                                                put("offset", requestedOffset)
+                                                put("limit", minOf(pageLimit, maxTracks - requestedOffset))
+                                            },
+                                        cookie = normalizedCookie,
+                                        tokenProvider = ::ensureWebToken,
+                                    ).spotifyLibraryTrackItems()
+                                        .mapNotNull { it.toSpotifyInitialStatePlaylistSong() }
+                                }.getOrNull()
+                            }
+                        }.awaitAll()
+                    }
+                var stopped = false
+                for (pageSongs in pages) {
+                    if (pageSongs.isNullOrEmpty()) {
+                        stopped = true
+                        break
+                    }
+                    songs += pageSongs
+                }
+                if (stopped) break
+            }
+        } else if (targetTotal == null) {
+            var offset = step
+            while (songs.size < maxTracks) {
+                val page =
+                    postGraphQl<JsonObject>(
+                        operation = "fetchLibraryTracks",
+                        variables =
+                            buildJsonObject {
+                                put("uri", "spotify:collection:tracks")
+                                put("offset", offset)
+                                put("limit", minOf(pageLimit, maxTracks - songs.size))
+                            },
+                        cookie = normalizedCookie,
+                        tokenProvider = ::ensureWebToken,
+                    )
+                val rawItems = page.spotifyLibraryTrackItems()
+                val pageSongs = rawItems.mapNotNull { it.toSpotifyInitialStatePlaylistSong() }
+                if (rawItems.isEmpty() || pageSongs.isEmpty()) break
+                songs += pageSongs
+                offset += rawItems.size
+            }
+        }
+
+        return songs.take(maxTracks).distinctBy { it.id } to total
     }
 
     private fun scoreWebpackHashMap(map: Map<Int, String>): Double =
@@ -8761,12 +8892,16 @@ object SpotifyCanvasClient {
         }
     }
 
-    private suspend fun ensureClientTokenBestEffort(normalizedCookie: String): String? =
-        runCatching { ensureClientToken(normalizedCookie) }
+    private suspend fun ensureClientTokenBestEffort(normalizedCookie: String): String? {
+        if (System.currentTimeMillis() < clientTokenFailureUntilMs) return null
+        return runCatching { ensureClientToken(normalizedCookie) }
+            .onSuccess { clientTokenFailureUntilMs = 0L }
             .onFailure { error ->
                 if (error is CancellationException) throw error
+                clientTokenFailureUntilMs = System.currentTimeMillis() + 60_000L
                 Timber.d(error, "Spotify client-token fetch skipped")
             }.getOrNull()
+    }
 
     private suspend fun ensureClientToken(normalizedCookie: String): String =
         clientTokenMutex.withLock {
@@ -8801,7 +8936,7 @@ object SpotifyCanvasClient {
                     .header("Accept", "application/json")
                     .header("Origin", WEB_ORIGIN)
                     .header("Referer", WEB_REFERER)
-                    .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                    .post(payload.toString().toByteArray(Charsets.UTF_8).toRequestBody(JSON_MEDIA_TYPE))
                     .build()
 
             withContext(Dispatchers.IO) {
@@ -8813,6 +8948,7 @@ object SpotifyCanvasClient {
                     val refreshSeconds = granted.long("refresh_after_seconds") ?: 1200L
                     clientToken = value
                     clientTokenExpiryMs = System.currentTimeMillis() + (refreshSeconds * 1000L).coerceAtLeast(60_000L) - 30_000L
+                    clientTokenFailureUntilMs = 0L
                     value
                 }
             }
@@ -9475,31 +9611,42 @@ object SpotifyCanvasClient {
         normalizedCookie: String,
         tokenProvider: suspend (String) -> String,
     ): Map<String, SongItem> =
-        refs
-            .distinctBy { it.id }
-            .chunked(50)
-            .flatMap { chunk ->
-                postGraphQl<JsonObject>(
-                    operation = "decorateContextTracks",
-                    variables =
-                        buildJsonObject {
-                            put(
-                                "uris",
-                                JsonArray(
-                                    chunk.map { ref ->
-                                        JsonPrimitive("spotify:track:${ref.id}")
+        coroutineScope {
+            val out = linkedMapOf<String, SongItem>()
+            for (batch in refs.distinctBy { it.id }.chunked(50).chunked(GRAPH_PLAYLIST_CONCURRENCY)) {
+                val pages =
+                    batch.map { chunk ->
+                        async(Dispatchers.IO) {
+                            postGraphQl<JsonObject>(
+                                operation = "decorateContextTracks",
+                                variables =
+                                    buildJsonObject {
+                                        put(
+                                            "uris",
+                                            JsonArray(
+                                                chunk.map { ref ->
+                                                    JsonPrimitive("spotify:track:${ref.id}")
+                                                },
+                                            ),
+                                        )
                                     },
-                                ),
-                            )
-                        },
-                    cookie = normalizedCookie,
-                    hashOverride = SPOTIFY_DECORATE_CONTEXT_TRACKS_HASH,
-                    tokenProvider = tokenProvider,
-                ).obj("data")
-                    ?.array("tracks")
-                    .orEmpty()
-                    .mapNotNull { it.obj?.toSpotifyInitialStatePlaylistSong() }
-            }.associateBy { it.id.spotifyTrackId() ?: it.id }
+                                cookie = normalizedCookie,
+                                hashOverride = SPOTIFY_DECORATE_CONTEXT_TRACKS_HASH,
+                                tokenProvider = tokenProvider,
+                            ).obj("data")
+                                ?.array("tracks")
+                                .orEmpty()
+                                .mapNotNull { it.obj?.toSpotifyInitialStatePlaylistSong() }
+                        }
+                    }.awaitAll()
+                for (songs in pages) {
+                    for (song in songs) {
+                        out[song.id.spotifyTrackId() ?: song.id] = song
+                    }
+                }
+            }
+            out
+        }
 
     private fun JsonObject.spotifyGraphPlaylistTrackData(): JsonObject? {
         val wrapper =
@@ -9666,10 +9813,14 @@ object SpotifyCanvasClient {
                     )
                 },
             duration =
-                obj("duration")
+                obj("trackDuration")
                     ?.long("totalMilliseconds")
                     ?.div(1000)
                     ?.toInt()
+                    ?: obj("duration")
+                        ?.long("totalMilliseconds")
+                        ?.div(1000)
+                        ?.toInt()
                     ?: long("duration_ms")?.div(1000)?.toInt(),
             thumbnail = albumObject?.spotifyInitialStateImageUrl().orEmpty(),
             explicit =

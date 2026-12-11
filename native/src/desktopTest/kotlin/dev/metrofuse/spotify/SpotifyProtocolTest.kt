@@ -1,5 +1,6 @@
 package dev.metrofuse.spotify
 
+import dev.metrofuse.api.HomeLayout
 import dev.metrofuse.api.PlaybackState
 import dev.metrofuse.api.LyricsRequest
 import dev.metrofuse.api.PluginContext
@@ -10,7 +11,9 @@ import dev.metrofuse.api.WebLoginRequest
 import dev.metrofuse.sdk.acceptsBrowserNavigation
 import dev.metrofuse.sdk.captureBrowserCookies
 import dev.metrofuse.spotify.legacy.Artist
+import dev.metrofuse.spotify.legacy.ExternalPlaylistPage
 import dev.metrofuse.spotify.legacy.MediaMetadata
+import dev.metrofuse.spotify.legacy.PlaylistItem
 import dev.metrofuse.spotify.legacy.SongItem
 import dev.metrofuse.spotify.legacy.SpotifyCanvasClient
 import dev.metrofuse.spotify.legacy.SpotifyHomeFeedParser
@@ -671,5 +674,138 @@ class SpotifyProtocolTest {
             manager.destroy()
             scope.cancel()
         }
+    }
+
+    @Test fun homeFeedParserStructuresMobileShortcutsAndLayouts() {
+        val idA = "1111111111111111111111"
+        val idB = "2222222222222222222222"
+        val idC = "3333333333333333333333"
+        val idD = "4444444444444444444444"
+        fun playlistJson(id: String, name: String) =
+            """
+            {
+              "data": { "__typename": "HomeRecsItemData" },
+              "content": {
+                "__typename": "PlaylistResponseWrapper",
+                "data": {
+                  "__typename": "Playlist",
+                  "uri": "spotify:playlist:$id",
+                  "name": "$name",
+                  "attributes": [{ "key": "image_url", "value": "https://i.scdn.co/image/$id" }]
+                }
+              }
+            }
+            """.trimIndent()
+        fun trackJson(id: String, name: String) =
+            """
+            {
+              "content": {
+                "__typename": "TrackResponseWrapper",
+                "data": {
+                  "__typename": "Track",
+                  "uri": "spotify:track:$id",
+                  "name": "$name",
+                  "trackDuration": { "totalMilliseconds": 180000 },
+                  "artists": { "items": [{ "profile": { "name": "Artist" }, "uri": "spotify:artist:$idB" }] },
+                  "albumOfTrack": { "uri": "spotify:album:$idB", "name": "Album", "coverArt": { "sources": [{ "url": "https://i.scdn.co/image/$id", "width": 640 }] } }
+                }
+              }
+            }
+            """.trimIndent()
+
+        val home =
+            Json.parseToJsonElement(
+                """
+                {
+                  "data": {
+                    "home": {
+                      "greeting": { "transformedLabel": "Good afternoon" },
+                      "sectionContainer": {
+                        "sections": {
+                          "items": [
+                            {
+                              "data": { "__typename": "HomeShortsSectionData" },
+                              "sectionItems": { "items": [${playlistJson(idA, "Liked Mix")}, ${playlistJson(idB, "Focus")}] }
+                            },
+                            {
+                              "data": { "__typename": "HomeGenericSectionData", "title": { "transformedLabel": "Chill" } },
+                              "sectionItems": { "items": [${playlistJson(idC, "Chill Vibes")}, ${playlistJson(idD, "Sunday")}] }
+                            },
+                            {
+                              "data": { "__typename": "HomeGenericSectionData", "title": { "transformedLabel": "To get you started" } },
+                              "sectionItems": { "items": [${playlistJson(idA, "Liked Mix")}] }
+                            },
+                            {
+                              "data": { "__typename": "HomeGenericSectionData", "title": { "transformedLabel": "Popular radio" } },
+                              "sectionItems": { "items": [${playlistJson(idC, "Radio One")}, ${playlistJson(idD, "Radio Two")}] }
+                            },
+                            {
+                              "data": { "__typename": "HomeGenericSectionData", "title": { "transformedLabel": "More like Focus" } },
+                              "sectionItems": { "items": [${playlistJson(idB, "Deep Focus")}, ${playlistJson(idD, "Ambient")}] }
+                            },
+                            {
+                              "data": { "__typename": "HomeGenericSectionData", "title": { "transformedLabel": "Heavy rotation tracks" } },
+                              "sectionItems": { "items": [${trackJson(idA, "T1")}, ${trackJson(idB, "T2")}, ${trackJson(idC, "T3")}, ${trackJson(idD, "T4")}] }
+                            },
+                            {
+                              "data": { "__typename": "HomeRecentlyPlayedSectionData", "title": { "transformedLabel": "Recently played" } },
+                              "sectionItems": { "items": [${playlistJson(idB, "Focus")}, ${playlistJson(idC, "Last")}] }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+                """.trimIndent(),
+            ).jsonObject
+
+        val shelves = SpotifyHomeFeedParser.parse(home).shelves()
+        assertEquals(
+            listOf(
+                "Good afternoon" to HomeLayout.ROWS_GRID,
+                "Recently played" to HomeLayout.CARDS,
+                "More like Focus" to HomeLayout.CARDS,
+                "Heavy rotation tracks" to HomeLayout.ROWS_GRID,
+                "Popular radio" to HomeLayout.CARDS,
+                "Chill" to HomeLayout.CARDS,
+            ),
+            shelves.map { it.title to it.layout },
+        )
+        assertTrue(shelves.first().items.size in 4..8)
+    }
+
+    @Test fun externalPlaylistCompletionAcceptsGenuineThirtySongAndCompletePages() = with(SpotifyCanvasClient) {
+        val sampleSongs = (1..30).map { index ->
+            SongItem(
+                id = "spotify:track:${index.toString().padStart(22, '0')}",
+                title = "Track $index",
+                artists = listOf(Artist("Artist")),
+                thumbnail = "https://i.scdn.co/image/cover",
+            )
+        }
+        val genuineThirty = ExternalPlaylistPage(
+            playlist = PlaylistItem("spotify:playlist:$first", "30 Songs", null, "30 songs", null),
+            songs = sampleSongs,
+            complete = false,
+        )
+        assertFalse(genuineThirty.isSuspiciousThirtySongSpotifyPlaylistPage())
+        assertTrue(genuineThirty.isCompleteSpotifyPlaylistPage())
+
+        val partialThirtyOfHundred = ExternalPlaylistPage(
+            playlist = PlaylistItem("spotify:playlist:$first", "Big Playlist", null, "100 songs", null),
+            songs = sampleSongs,
+            complete = false,
+        )
+        assertTrue(partialThirtyOfHundred.isSuspiciousThirtySongSpotifyPlaylistPage())
+        assertFalse(partialThirtyOfHundred.isCompleteSpotifyPlaylistPage())
+
+        val completeWithSkippedUnavailable = ExternalPlaylistPage(
+            playlist = PlaylistItem("spotify:playlist:$first", "Huge Playlist", null, "5295 songs", null),
+            songs = sampleSongs,
+            complete = true,
+        )
+        assertFalse(completeWithSkippedUnavailable.isSuspiciousThirtySongSpotifyPlaylistPage())
+        assertTrue(completeWithSkippedUnavailable.isCompleteSpotifyPlaylistPage())
     }
 }

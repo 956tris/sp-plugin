@@ -40,7 +40,7 @@ export function track(value) {
   value=unwrap(value);if(!value||value.is_local)return null;
   const id=entityId(value.uri??value.id),title=name(value);if(!id||typeof title!=='string'||!title.trim())return null;
   const artists=arr(value.artists).map(x=>unwrap(x)).map(x=>({id:entityId(x?.uri??x?.id,'artist'),name:name(x)})).filter(x=>typeof x.name==='string'&&x.name.trim());
-  const album=unwrap(value.album??value.albumOfTrack),durationMs=Number(value.duration_ms??value.duration?.totalMilliseconds??value.duration?.milliseconds);
+  const album=unwrap(value.album??value.albumOfTrack),durationMs=Number(value.duration_ms??value.trackDuration?.totalMilliseconds??value.duration?.totalMilliseconds??value.duration?.milliseconds);
   const extras={provider:'spotify','spotify.uri':'spotify:track:'+id,explicit:String(value.explicit??value.contentRating?.label==='EXPLICIT'),
     'spotify.metadata':JSON.stringify(value)};
   const isrc=value.external_ids?.isrc??value.isrc;if(isrc)extras.isrc=isrc;
@@ -84,23 +84,121 @@ export function searchResult(root,limit=30) {
     artists:entries(['artists']).map(value=>artist(value)).filter(Boolean).slice(0,limit),
     playlists:entries(['playlists']).map(value=>playlist(value)).filter(Boolean).slice(0,limit)};
 }
-export function homeShelves(root) {
+const homeItemId=item=>(item?.track??item?.album??item?.artist??item?.playlist)?.id;
+function mobileShelfTier(title,layout,isShorts){
+  if(isShorts)return 0;
+  const t=String(title??'').trim().toLowerCase();
+  if(t==='jump back in'||t==='recently played')return 1;
+  if(t.startsWith('made for')||t.includes('your top mixes')||t.includes('daily mix')||t.includes('discover')||
+    t.startsWith('recommended for')||t.startsWith('soundtrack your')||t.startsWith('more like')||
+    t.startsWith('because you')||t.includes('picked for you')||t.includes('new releases')||
+    t==='to get you started'||t.includes('mixes'))return 2;
+  if(layout==='ROWS_GRID')return 3;
+  if(t.includes('favorite artists')||t.includes('favourite artists')||t.includes('suggested artists')||
+    t.includes('popular radio')||t.includes('radio')||t.includes('stations'))return 4;
+  if(t.startsWith('popular ')||t.includes('biggest hits')||t.includes('charts')||t.startsWith('top '))return 5;
+  return 6;
+}
+function collectQuickAccess(seed,sections,quickAccessExtras,recentTracks){
+  const seen=new Map();
+  const addItems=items=>{for(const item of items){if(seen.size>=8)break;const id=homeItemId(item);if(id&&!seen.has(id))seen.set(id,item);}};
+  addItems(seed);
+  const rank=title=>{
+    const t=String(title??'').trim().toLowerCase();
+    if(t==='recently played'||t==='jump back in')return 0;
+    if(t==='to get you started'||t.startsWith('made for'))return 1;
+    if(t.startsWith('more like')||t.startsWith('recommended'))return 2;
+    if(t.includes('mix')||t.includes('radio'))return 3;
+    return 4;
+  };
+  const ordered=[...sections].filter(s=>!s.isShorts).sort((a,b)=>rank(a.title)-rank(b.title));
+  for(const s of ordered){
+    if(seen.size>=8)break;
+    const nonTracks=s.items.filter(i=>!i.track);
+    if(nonTracks.length)addItems(nonTracks.slice(0,2));
+  }
+  addItems(quickAccessExtras);
+  for(const s of ordered){if(seen.size>=8)break;addItems(s.items);}
+  addItems(recentTracks);
+  return [...seen.values()];
+}
+export function homeShelves(root,options={}) {
   const found=[];let visited=0;
   const titleText=x=>typeof x==='string'?x:(x?.transformedLabel??x?.translatedBaseText??x?.text);
+  const homeNode=root?.data?.home??root?.home??root;
+  const greeting=titleText(homeNode?.greeting);
   const walk=(value,depth=0)=>{
     if(!value||depth>12||++visited>30000)return;
     if(Array.isArray(value)){for(const child of value)walk(child,depth+1);return;}
     if(typeof value!=='object')return;
     const data=value.data??value;
-    const title=titleText(value.title)??titleText(data.title)??titleText(data.header?.title);
+    const typeName=data?.__typename??value.__typename;
+    const isShorts=typeName==='HomeShortsSectionData'||(typeof value.uri==='string'&&value.uri.toLowerCase().includes('shorts'));
+    const rawTitle=titleText(value.title)??titleText(data.title)??titleText(data.header?.title);
+    const title=(typeof rawTitle==='string'&&rawTitle.trim())?rawTitle:(isShorts?(greeting||'Jump back in'):null);
     const candidates=arr(value.sectionItems??value.items??value.content?.items??data.sectionItems??data.items??value.sectionContainer?.items);
     if(typeof title==='string'&&title.trim()&&candidates.length){
-      const items=candidates.map(homeItem).filter(Boolean);
-      if(items.length){found.push({title,items});return;}
+      const items=[];const seenIds=new Set();
+      for(const item of candidates.map(homeItem).filter(Boolean)){
+        const id=homeItemId(item);if(!id||seenIds.has(id))continue;
+        seenIds.add(id);items.push(item);if(isShorts&&items.length>=8)break;
+      }
+      if(items.length){found.push({title:title.trim().slice(0,256),items,isShorts,order:found.length});return;}
     }
     for(const child of Object.values(value))walk(child,depth+1);
   };walk(root);
-  const keys=new Set();return found.filter(s=>{const key=s.title+'|'+s.items.map(i=>(i.track??i.album??i.artist??i.playlist).id).join('|');if(keys.has(key))return false;keys.add(key);return true;});
+
+  const recentExtras=arr(options.recentTracks).map(t=>t?.track?t:{track:t}).filter(i=>i.track&&homeItemId(i));
+  const quickExtras=arr(options.quickAccessExtras).filter(i=>homeItemId(i));
+  if(recentExtras.length){
+    const recentIdx=found.findIndex(s=>s.title.toLowerCase()==='recently played');
+    if(recentIdx>=0){
+      if(found[recentIdx].items.length<4){
+        const seenIds=new Set();const merged=[];
+        for(const item of [...found[recentIdx].items,...recentExtras]){
+          const id=homeItemId(item);if(id&&!seenIds.has(id)){seenIds.add(id);merged.push(item);if(merged.length>=12)break;}
+        }
+        found[recentIdx]={...found[recentIdx],items:merged};
+      }
+    }else if(recentExtras.length>=2&&(found.length>=2||quickExtras.length>0)){
+      found.push({title:'Recently played',items:recentExtras.slice(0,12),isShorts:false,order:found.length});
+    }
+  }
+
+  const shortsIdx=found.findIndex(s=>s.isShorts);
+  if(shortsIdx>=0){
+    if(found[shortsIdx].items.length<8){
+      found[shortsIdx]={...found[shortsIdx],items:collectQuickAccess(found[shortsIdx].items,found,quickExtras,recentExtras)};
+    }
+  }else if(found.length>=2||quickExtras.length>0||recentExtras.length>0){
+    const quickItems=collectQuickAccess([],found,quickExtras,recentExtras);
+    if(quickItems.length>=2){
+      found.unshift({title:String(greeting||'Jump back in').trim().slice(0,256),items:quickItems,isShorts:true,order:-1});
+    }
+  }
+
+  const shortsIds=new Set(found.filter(s=>s.isShorts).flatMap(s=>s.items.map(homeItemId)));
+  const cleaned=found.length>1?found.filter(s=>s.isShorts||s.items.length!==1||!shortsIds.has(homeItemId(s.items[0]))):found;
+  const effective=cleaned.length?cleaned:found;
+
+  const styled=effective.map(s=>{
+    const items=[];const seenIds=new Set();
+    for(const item of s.items){const id=homeItemId(item);if(id&&!seenIds.has(id)){seenIds.add(id);items.push(item);if(items.length>=40)break;}}
+    const songCount=items.filter(i=>Boolean(i.track)).length;
+    const isSongHeavy=items.length>=4&&songCount*4>=items.length*3;
+    const layout=(s.isShorts||isSongHeavy)?'ROWS_GRID':'CARDS';
+    return {title:s.title,items,layout,tier:mobileShelfTier(s.title,layout,s.isShorts),order:s.order};
+  }).sort((a,b)=>(a.tier-b.tier)||(a.order-b.order));
+
+  const keys=new Set(),out=[];let remaining=1000;
+  for(const s of styled){
+    if(!s.title||!s.items.length||out.length>=60||remaining<=0)continue;
+    const key=s.title+'|'+s.items.map(homeItemId).join('|');
+    if(keys.has(key))continue;keys.add(key);
+    const clipped=s.items.slice(0,remaining);remaining-=clipped.length;
+    out.push({title:s.title,items:clipped,layout:s.layout});
+  }
+  return out;
 }
 function normal(value) {return String(value??'').normalize('NFKD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[^a-z0-9]+/g,' ').trim();}
 export function matchTrack(candidates,expectation) {
@@ -158,8 +256,8 @@ export class SpotifyCatalog {
   async hydrate(items,snapshot,albumValue) {
     const values=items.map(unwrap),missing=[...new Set(values.filter(v=>!track(v)||!arr(v?.artists).length).map(v=>entityId(v?.uri??v?.id)).filter(Boolean))],loaded=new Map();
     const chunks=[];for(let offset=0;offset<missing.length;offset+=50)chunks.push(missing.slice(offset,offset+50));
-    for(let i=0;i<chunks.length;i+=4){
-      await Promise.all(chunks.slice(i,i+4).map(async ids=>{
+    for(let i=0;i<chunks.length;i+=6){
+      await Promise.all(chunks.slice(i,i+6).map(async ids=>{
         let entries;
         try{const root=await this.session.graph('decorateContextTracks',{uris:ids.map(id=>'spotify:track:'+id)},snapshot);entries=arr(root.data?.tracks).map(unwrap);if(!entries.length)throw Error('SPOTIFY_TRACK_METADATA_UNAVAILABLE');}
         catch(error){this.session.check(snapshot);entries=arr((await this.session.rest('/tracks',{ids:ids.join(','),market:'from_token'},snapshot)).tracks);}
@@ -219,16 +317,18 @@ export class SpotifyCatalog {
       if(cached)return cached;
       let items=[];
       try {
-        const first=await this.session.graph('fetchLibraryTracks',{uri:'spotify:collection:tracks',offset:0,limit:100},snapshot);
+        const pageLimit=250;
+        const first=await this.session.graph('fetchLibraryTracks',{uri:'spotify:collection:tracks',offset:0,limit:pageLimit},snapshot);
         const data=first.data?.me?.library?.tracks;
         if(!data||!Array.isArray(data.items))throw Error('SPOTIFY_LIBRARY_UNAVAILABLE');
         const firstItems=data.items.map(unwrap).map(track).filter(Boolean);
         items.push(...firstItems);
         const total=Math.min(Number(data.totalCount??firstItems.length),10000);
-        const offsets=[];for(let off=data.items.length;off<total;off+=100)offsets.push(off);
-        for(let i=0;i<offsets.length;i+=4){
-          const batch=await Promise.all(offsets.slice(i,i+4).map(offset=>
-            this.session.graph('fetchLibraryTracks',{uri:'spotify:collection:tracks',offset,limit:100},snapshot)
+        const step=Math.max(1,Math.min(data.items.length||pageLimit,pageLimit));
+        const offsets=[];for(let off=data.items.length;off<total;off+=step)offsets.push(off);
+        for(let i=0;i<offsets.length;i+=6){
+          const batch=await Promise.all(offsets.slice(i,i+6).map(offset=>
+            this.session.graph('fetchLibraryTracks',{uri:'spotify:collection:tracks',offset,limit:pageLimit},snapshot)
               .then(r=>arr(r.data?.me?.library?.tracks?.items).map(unwrap).map(track).filter(Boolean))
           ));
           for(const pageItems of batch)items.push(...pageItems);
@@ -246,19 +346,27 @@ export class SpotifyCatalog {
     if(cached)return cached;
     let out=null;
     try {
-      const root=await this.session.graph('fetchPlaylist',{uri:'spotify:playlist:'+id,offset:0,limit:100,enableWatchFeedEntrypoint:false},snapshot),value=root.data?.playlistV2??root.data?.playlist;
+      const pageLimit=500;
+      const root=await this.session.graph('fetchPlaylist',{uri:'spotify:playlist:'+id,offset:0,limit:pageLimit,enableWatchFeedEntrypoint:false},snapshot),value=root.data?.playlistV2??root.data?.playlist;
       if(value){
         const items=arr(value.content??value.tracks),count=Math.min(Number(value.content?.totalCount??items.length),10000);
-        const offsets=[];for(let off=items.length;off<count;off+=100)offsets.push(off);
+        const step=Math.max(1,Math.min(items.length||pageLimit,pageLimit));
+        const offsets=[];for(let off=items.length;off<count;off+=step)offsets.push(off);
         const pages=[items];
-        for(let i=0;i<offsets.length;i+=4){
-          const batch=await Promise.all(offsets.slice(i,i+4).map(offset=>
-            this.session.graph('fetchPlaylistContents',{uri:'spotify:playlist:'+id,offset,limit:100},snapshot)
+        for(let i=0;i<offsets.length;i+=6){
+          const batch=await Promise.all(offsets.slice(i,i+6).map(offset=>
+            this.session.graph('fetchPlaylist',{uri:'spotify:playlist:'+id,offset,limit:pageLimit,enableWatchFeedEntrypoint:false},snapshot)
               .then(p=>arr((p.data?.playlistV2??p.data?.playlist)?.content))
           ));
           for(const extra of batch){if(!extra.length)break;pages.push(extra);}
         }
-        const tracks=await this.hydrate(pages.flat(),snapshot);
+        const rawItems=pages.flat();
+        const parsed=rawItems.map(v=>track(unwrap(v)));
+        const needsHydrate=parsed.some((item,index)=>{
+          const raw=unwrap(rawItems[index]);
+          return (!item&&Boolean(entityId(raw?.uri??raw?.id)))||(item&&!item.artist);
+        });
+        const tracks=needsHydrate?await this.hydrate(rawItems,snapshot):parsed.filter(Boolean);
         out=playlist(value,tracks);
       }
     }catch(error){this.session.check(snapshot);}
@@ -291,6 +399,18 @@ export class SpotifyCatalog {
     if(out)cacheSet(this.artistCache,cacheKey,out,300000,64);
     return out;
   }
+  async homeQuickAccessExtras(snapshot) {
+    try {
+      const libVars=filter=>({filters:[filter],order:null,textFilter:'',features:['LIKED_SONGS'],limit:8,offset:0,flatten:false,expandedFolders:[],folderUri:null,includeFoldersWhenFlattening:true,withCuration:false});
+      const [plRoot,alRoot]=await Promise.all([
+        this.session.graph('libraryV3',libVars('Playlists'),snapshot).catch(()=>null),
+        this.session.graph('libraryV3',libVars('Albums'),snapshot).catch(()=>null),
+      ]);
+      const pls=arr(plRoot?.data?.me?.libraryV3?.items).map(unwrap).filter(v=>v?.uri&&v.uri!=='spotify:collection:tracks').map(v=>playlist(v)).filter(Boolean).map(p=>({playlist:p}));
+      const als=arr(alRoot?.data?.me?.libraryV3?.items).map(unwrap).map(v=>album(v)).filter(Boolean).map(a=>({album:a}));
+      return [...pls,...als].slice(0,8);
+    }catch{return [];}
+  }
   async home() {
     const snapshot=this.session.snapshot();
     const cacheKey=String(snapshot.revision),cached=cacheGet(this.homeCache,cacheKey);
@@ -298,14 +418,18 @@ export class SpotifyCatalog {
     const spT=snapshot.cookie.split('; ').find(x=>x.startsWith('sp_t='))?.slice(5)??'';
     const systemTimeZone=this.session.host.locale?.().timeZone||(typeof Intl==='object'?Intl.DateTimeFormat().resolvedOptions().timeZone:'UTC');
     const timeZone=await this.session.host.settings.get('timeZone')||systemTimeZone;
+    const extrasPromise=this.homeQuickAccessExtras(snapshot);
+    const recentsPromise=this.recent(12).then(r=>arr(r?.tracks)).catch(()=>[]);
     try {
       const root=await this.session.graph('home',{includeHomeChapterVideoCards:false,homeEndUserIntegration:'INTEGRATION_WEB_PLAYER',timeZone,sp_t:spT,facet:'',sectionItemsLimit:20,includeEpisodeContentRatingsV2:false},snapshot);
-      const shelves=homeShelves(root);
+      const [quickAccessExtras,recentTracks]=await Promise.all([extrasPromise,recentsPromise]);
+      const shelves=homeShelves(root,{quickAccessExtras,recentTracks});
       if(shelves.length){const out={shelves};cacheSet(this.homeCache,cacheKey,out,120000,4);return out;}
     }catch(error){this.session.check(snapshot);}
     try {
       const root=await this.session.graph('home',{timeZone,sp_t:spT,facet:'',sectionItemsLimit:20},snapshot);
-      const shelves=homeShelves(root);
+      const [quickAccessExtras,recentTracks]=await Promise.all([extrasPromise,recentsPromise]);
+      const shelves=homeShelves(root,{quickAccessExtras,recentTracks});
       if(shelves.length){const out={shelves};cacheSet(this.homeCache,cacheKey,out,120000,4);return out;}
     }catch(error){this.session.check(snapshot);}
     const requests=[['Recently played','/me/player/recently-played',v=>track(v)],['Your playlists','/me/playlists',v=>playlist(v)],['Your top tracks','/me/top/tracks',v=>track(v)]];

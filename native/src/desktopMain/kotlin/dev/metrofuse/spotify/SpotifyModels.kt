@@ -4,10 +4,12 @@ import dev.metrofuse.api.CatalogAlbum
 import dev.metrofuse.api.CatalogArtist
 import dev.metrofuse.api.CatalogPlaylist
 import dev.metrofuse.api.HomeItem
+import dev.metrofuse.api.HomeLayout
 import dev.metrofuse.api.HomeShelf
 import dev.metrofuse.api.Track
 import dev.metrofuse.spotify.legacy.AlbumItem
 import dev.metrofuse.spotify.legacy.ArtistItem
+import dev.metrofuse.spotify.legacy.HomeSectionLayout
 import dev.metrofuse.spotify.legacy.MediaMetadata
 import dev.metrofuse.spotify.legacy.PlaylistItem
 import dev.metrofuse.spotify.legacy.SongItem
@@ -46,7 +48,14 @@ internal fun YTItem.item(): HomeItem =
         is PlaylistItem -> HomeItem(playlist = playlist())
     }
 
-internal fun dev.metrofuse.spotify.legacy.HomePage.shelves() = sections.map { HomeShelf(it.title, it.items.map(YTItem::item)) }
+internal fun dev.metrofuse.spotify.legacy.HomePage.shelves() =
+    sections.map {
+        HomeShelf(
+            it.title,
+            it.items.map(YTItem::item),
+            if (it.layout == HomeSectionLayout.ROWS_GRID) HomeLayout.ROWS_GRID else HomeLayout.CARDS,
+        )
+    }
 
 internal fun Track.legacy() =
     MediaMetadata(

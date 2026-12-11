@@ -7,13 +7,251 @@ import dev.metrofuse.spotify.legacy.Album as TubeAlbum
 import dev.metrofuse.spotify.legacy.Artist as TubeArtist
 
 object SpotifyHomeFeedParser {
-    fun parse(root: JsonObject): HomePage {
-        val sections =
+    private const val MAX_SHORTS_ITEMS = 8
+    private const val MAX_SHELF_ITEMS = 40
+    private const val MAX_HOME_SHELVES = 60
+    private const val MAX_TOTAL_HOME_ITEMS = 1000
+
+    private data class ParsedSection(
+        val section: HomePage.Section,
+        val isShorts: Boolean,
+        val order: Int,
+    )
+
+    fun parse(
+        root: JsonObject,
+        quickAccessExtras: List<YTItem> = emptyList(),
+        recentTracks: List<SongItem> = emptyList(),
+    ): HomePage {
+        val greeting = extractGreeting(root)
+        val rawParsed =
             extractSections(root)
-                .mapNotNull(::parseSection)
+                .mapIndexedNotNull { index, element ->
+                    parseSection(element, greeting, index)
+                }.distinctBy { parsed ->
+                    parsed.section.title to parsed.section.items.joinToString("|") { it.id }
+                }.toMutableList()
+
+        // Enrich thin "Recently played" section or append one if absent when recentTracks were loaded.
+        if (recentTracks.isNotEmpty()) {
+            val recentIdx = rawParsed.indexOfFirst { it.section.title.equals("Recently played", ignoreCase = true) }
+            if (recentIdx >= 0) {
+                val existing = rawParsed[recentIdx]
+                if (existing.section.items.size < 4) {
+                    val merged = (existing.section.items + recentTracks).distinctBy { it.id }.take(12)
+                    rawParsed[recentIdx] = existing.copy(section = existing.section.copy(items = merged))
+                }
+            } else if (recentTracks.size >= 2 && (rawParsed.size >= 2 || quickAccessExtras.isNotEmpty())) {
+                rawParsed +=
+                    ParsedSection(
+                        section =
+                            HomePage.Section(
+                                title = "Recently played",
+                                label = null,
+                                thumbnail = null,
+                                items = recentTracks.distinctBy { it.id }.take(12),
+                                layout = HomeSectionLayout.CARDS,
+                            ),
+                        isShorts = false,
+                        order = rawParsed.size,
+                    )
+            }
+        }
+
+        val hasExplicitShorts = rawParsed.any { it.isShorts }
+        val shouldSynthesizeShorts =
+            !hasExplicitShorts &&
+                (rawParsed.size >= 2 || quickAccessExtras.isNotEmpty() || recentTracks.isNotEmpty())
+
+        if (hasExplicitShorts) {
+            val firstShortsIdx = rawParsed.indexOfFirst { it.isShorts }
+            val existing = rawParsed[firstShortsIdx]
+            if (existing.section.items.size < MAX_SHORTS_ITEMS) {
+                val filled =
+                    collectQuickAccessItems(
+                        seed = existing.section.items,
+                        sections = rawParsed,
+                        quickAccessExtras = quickAccessExtras,
+                        recentTracks = recentTracks,
+                    )
+                rawParsed[firstShortsIdx] =
+                    existing.copy(
+                        section =
+                            existing.section.copy(
+                                items = filled,
+                                layout = HomeSectionLayout.ROWS_GRID,
+                            ),
+                    )
+            }
+        } else if (shouldSynthesizeShorts) {
+            val quickAccessItems =
+                collectQuickAccessItems(
+                    seed = emptyList(),
+                    sections = rawParsed,
+                    quickAccessExtras = quickAccessExtras,
+                    recentTracks = recentTracks,
+                )
+            if (quickAccessItems.size >= 2) {
+                rawParsed.add(
+                    0,
+                    ParsedSection(
+                        section =
+                            HomePage.Section(
+                                title = (greeting ?: "Jump back in").take(256),
+                                label = null,
+                                thumbnail = null,
+                                items = quickAccessItems,
+                                layout = HomeSectionLayout.ROWS_GRID,
+                            ),
+                        isShorts = true,
+                        order = -1,
+                    ),
+                )
+            }
+        }
+
+        val shortsIds =
+            rawParsed
+                .filter { it.isShorts }
+                .flatMapTo(mutableSetOf()) { parsed -> parsed.section.items.map { it.id } }
+
+        val cleaned =
+            rawParsed.filterNot { parsed ->
+                !parsed.isShorts &&
+                    parsed.section.items.size == 1 &&
+                    parsed.section.items.first().id in shortsIds &&
+                    rawParsed.size > 1
+            }.ifEmpty { rawParsed }
+
+        val styled =
+            cleaned.map { parsed ->
+                val items = parsed.section.items.distinctBy { it.id }.take(MAX_SHELF_ITEMS)
+                val isSongHeavy =
+                    items.size >= 4 && items.count { it is SongItem } * 4 >= items.size * 3
+                val layout =
+                    if (parsed.isShorts || isSongHeavy) {
+                        HomeSectionLayout.ROWS_GRID
+                    } else {
+                        HomeSectionLayout.CARDS
+                    }
+                parsed.copy(
+                    section =
+                        parsed.section.copy(
+                            title = parsed.section.title.trim().take(256),
+                            items = items,
+                            layout = layout,
+                        ),
+                )
+            }
+
+        val ordered =
+            styled
+                .sortedWith(compareBy({ spotifyMobileTier(it.section, it.isShorts) }, { it.order }))
+                .map { it.section }
+                .filter { it.title.isNotBlank() && it.items.isNotEmpty() }
                 .distinctBy { section -> section.title to section.items.joinToString("|") { it.id } }
 
-        return HomePage(chips = null, sections = sections)
+        val bounded = mutableListOf<HomePage.Section>()
+        var remainingItems = MAX_TOTAL_HOME_ITEMS
+        for (section in ordered) {
+            if (bounded.size >= MAX_HOME_SHELVES || remainingItems <= 0) break
+            val clipped = section.items.take(remainingItems)
+            if (clipped.isEmpty()) continue
+            bounded += if (clipped.size == section.items.size) section else section.copy(items = clipped)
+            remainingItems -= clipped.size
+        }
+
+        return HomePage(chips = null, sections = bounded)
+    }
+
+    private fun extractGreeting(root: JsonObject): String? {
+        val dataHome = root.obj("data")?.obj("home") ?: root.obj("home") ?: root
+        return dataHome.obj("greeting")?.spotifyLabel()?.takeIf { it.isNotBlank() }
+            ?: dataHome.string("greeting")
+    }
+
+    private fun collectQuickAccessItems(
+        seed: List<YTItem>,
+        sections: List<ParsedSection>,
+        quickAccessExtras: List<YTItem>,
+        recentTracks: List<SongItem>,
+    ): List<YTItem> {
+        val out = linkedMapOf<String, YTItem>()
+        fun addAllCapped(items: List<YTItem>) {
+            for (item in items) {
+                if (out.size >= MAX_SHORTS_ITEMS) break
+                out.putIfAbsent(item.id, item)
+            }
+        }
+        addAllCapped(seed)
+        val priorityContainers =
+            sections
+                .filter { !it.isShorts }
+                .sortedBy { parsed ->
+                    val t = parsed.section.title.trim().lowercase()
+                    when {
+                        t == "recently played" || t == "jump back in" -> 0
+                        t == "to get you started" || t.startsWith("made for") -> 1
+                        t.startsWith("more like") || t.startsWith("recommended") -> 2
+                        t.contains("mix") || t.contains("radio") -> 3
+                        else -> 4
+                    }
+                }
+        // Prefer playlists/albums/artists in the top 2x4 shortcuts grid like Spotify Mobile.
+        for (parsed in priorityContainers) {
+            if (out.size >= MAX_SHORTS_ITEMS) break
+            val nonTracks = parsed.section.items.filter { it !is SongItem }
+            if (nonTracks.isNotEmpty()) {
+                addAllCapped(nonTracks.take(2))
+            }
+        }
+        addAllCapped(quickAccessExtras)
+        for (parsed in priorityContainers) {
+            if (out.size >= MAX_SHORTS_ITEMS) break
+            addAllCapped(parsed.section.items)
+        }
+        addAllCapped(recentTracks)
+        return out.values.toList()
+    }
+
+    private fun spotifyMobileTier(
+        section: HomePage.Section,
+        isShorts: Boolean,
+    ): Int {
+        if (isShorts) return 0
+        val t = section.title.trim().lowercase()
+        return when {
+            t == "jump back in" || t == "recently played" -> 1
+
+            t.startsWith("made for") ||
+                t.contains("your top mixes") ||
+                t.contains("daily mix") ||
+                t.contains("discover") ||
+                t.startsWith("recommended for") ||
+                t.startsWith("soundtrack your") ||
+                t.startsWith("more like") ||
+                t.startsWith("because you") ||
+                t.contains("picked for you") ||
+                t.contains("new releases") ||
+                t == "to get you started" ||
+                t.contains("mixes") -> 2
+
+            section.layout == HomeSectionLayout.ROWS_GRID -> 3
+
+            t.contains("favorite artists") ||
+                t.contains("favourite artists") ||
+                t.contains("suggested artists") ||
+                t.contains("popular radio") ||
+                t.contains("radio") ||
+                t.contains("stations") -> 4
+
+            t.startsWith("popular ") ||
+                t.contains("biggest hits") ||
+                t.contains("charts") ||
+                t.startsWith("top ") -> 5
+
+            else -> 6
+        }
     }
 
     private fun extractSections(root: JsonObject): List<JsonElement> {
@@ -49,28 +287,44 @@ object SpotifyHomeFeedParser {
         }.distinct()
     }
 
-    private fun parseSection(element: JsonElement): HomePage.Section? {
+    private fun parseSection(
+        element: JsonElement,
+        greeting: String?,
+        order: Int,
+    ): ParsedSection? {
         val section = element.obj ?: return null
         val data = section.obj("data")
+        val typeName = data?.string("__typename") ?: section.string("__typename")
+        val sectionUri = section.string("uri") ?: data?.string("uri")
+        val isShorts =
+            typeName.equals("HomeShortsSectionData", ignoreCase = true) ||
+                sectionUri?.contains("shorts", ignoreCase = true) == true
 
         val title =
             data?.spotifySectionTitle()
                 ?: section.spotifySectionTitle()
-                ?: return null
+                ?: if (isShorts) (greeting ?: "Jump back in") else return null
         val items =
             section
                 .spotifySectionItemElements()
                 .mapNotNull(::parseItem)
                 .distinctBy { it.id }
+                .let { if (isShorts) it.take(MAX_SHORTS_ITEMS) else it }
 
         return if (items.isEmpty()) {
             null
         } else {
-            HomePage.Section(
-                title = title,
-                label = data?.spotifySectionSubtitle() ?: section.spotifySectionSubtitle(),
-                thumbnail = null,
-                items = items,
+            ParsedSection(
+                section =
+                    HomePage.Section(
+                        title = title,
+                        label = data?.spotifySectionSubtitle() ?: section.spotifySectionSubtitle(),
+                        thumbnail = null,
+                        items = items,
+                        layout = if (isShorts) HomeSectionLayout.ROWS_GRID else HomeSectionLayout.CARDS,
+                    ),
+                isShorts = isShorts,
+                order = order,
             )
         }
     }
@@ -203,6 +457,7 @@ object SpotifyHomeFeedParser {
     private fun JsonObject.spotifyArtworkUrl(): String? =
         listOf(
             obj("coverArt"),
+            obj("visualIdentityTrait")?.obj("squareCoverImage")?.obj("image"),
             obj("image"),
             obj("images"),
             obj("visuals")?.obj("avatarImage"),
@@ -270,7 +525,9 @@ object SpotifyHomeFeedParser {
         }
     }
 
-    private fun JsonObject.looksLikeSpotifySection(): Boolean = spotifySectionTitle() != null && spotifySectionItemElements().isNotEmpty()
+    private fun JsonObject.looksLikeSpotifySection(): Boolean =
+        (spotifySectionTitle() != null || obj("data")?.string("__typename").equals("HomeShortsSectionData", ignoreCase = true)) &&
+            spotifySectionItemElements().isNotEmpty()
 
     private fun JsonObject.spotifySectionTitle(): String? =
         obj("title")?.spotifyLabel()

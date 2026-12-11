@@ -703,3 +703,102 @@ test('stale or paused Connect playlists do not block playback and Liked Songs fa
   await player.requestState(track(raw()), session.snapshot(), 'spotify:collection:tracks');
   assert.deepEqual(commands, [URI]);
 });
+
+test('track parses trackDuration and playlist uses fetchPlaylist limit=500 without redundant hydration', async () => {
+  const graphTrack = track({
+    uri: URI,
+    name: 'One',
+    trackDuration: { totalMilliseconds: 187906 },
+    artists: { items: [{ profile: { name: 'Artist' }, uri: 'spotify:artist:' + OTHER }] },
+    albumOfTrack: { uri: 'spotify:album:' + OTHER, name: 'Album', coverArt: { sources: [{ url: 'https://i.scdn.co/image/cover', width: 640 }] } }
+  });
+  assert.equal(graphTrack.duration, 187906);
+
+  const calls = [];
+  const session = ready(() => assert.fail('Unexpected REST request'));
+  session.graph = async (op, vars) => {
+    calls.push([op, vars.offset, vars.limit, vars.enableWatchFeedEntrypoint]);
+    if (op !== 'fetchPlaylist') throw Error('Unexpected op ' + op);
+    const makeItem = idx => ({
+      itemV2: {
+        data: {
+          uri: 'spotify:track:' + String(idx).padStart(22, '0'),
+          name: 'Song ' + idx,
+          trackDuration: { totalMilliseconds: 180000 },
+          artists: { items: [{ profile: { name: 'Artist ' + idx }, uri: 'spotify:artist:' + OTHER }] },
+          albumOfTrack: { uri: 'spotify:album:' + OTHER, name: 'Album', coverArt: { sources: [{ url: 'https://i.scdn.co/image/cover', width: 640 }] } }
+        }
+      }
+    });
+    const count = vars.offset === 0 ? 500 : 120;
+    return {
+      data: {
+        playlistV2: {
+          uri: 'spotify:playlist:' + OTHER,
+          name: 'Mega Playlist',
+          ownerV2: { data: { name: 'Owner' } },
+          content: {
+            totalCount: 620,
+            items: Array.from({ length: count }, (_, i) => makeItem(vars.offset + i + 1))
+          }
+        }
+      }
+    };
+  };
+  const catalog = new SpotifyCatalog(session);
+  const pl = await catalog.playlist(OTHER);
+  assert.equal(pl.title, 'Mega Playlist');
+  assert.equal(pl.tracks.length, 620);
+  assert.equal(pl.tracks[0].duration, 180000);
+  assert.deepEqual(calls, [
+    ['fetchPlaylist', 0, 500, false],
+    ['fetchPlaylist', 500, 500, false],
+  ]);
+});
+
+test('homeShelves structures Spotify mobile shortcuts grid, suppresses 1-item duplicates, and orders mobile tiers', () => {
+  const plItem = (id, name) => ({
+    data: { __typename: 'HomeRecsItemData' },
+    content: { __typename: 'PlaylistResponseWrapper', data: { __typename: 'Playlist', uri: 'spotify:playlist:' + id, name, attributes: [{ key: 'image_url', value: 'https://i.scdn.co/image/' + id }] } }
+  });
+  const artistItem = (id, name) => ({
+    content: { __typename: 'ArtistResponseWrapper', data: { __typename: 'Artist', uri: 'spotify:artist:' + id, profile: { name }, visuals: { avatarImage: { sources: [{ url: 'https://i.scdn.co/image/' + id, width: 640 }] } } } }
+  });
+  const trackItem = (id, name) => ({
+    content: { __typename: 'TrackResponseWrapper', data: { __typename: 'Track', uri: 'spotify:track:' + id, name, duration: { totalMilliseconds: 180000 }, artists: { items: [{ profile: { name: 'Artist' }, uri: 'spotify:artist:' + OTHER }] }, albumOfTrack: { uri: 'spotify:album:' + OTHER, name: 'Album', coverArt: { sources: [{ url: 'https://i.scdn.co/image/' + id, width: 640 }] } } } }
+  });
+  const idA = '1111111111111111111111', idB = '2222222222222222222222', idC = '3333333333333333333333', idD = '4444444444444444444444', idE = '5555555555555555555555';
+  const root = {
+    data: {
+      home: {
+        greeting: { transformedLabel: 'Good evening' },
+        sectionContainer: {
+          sections: {
+            items: [
+              { data: { __typename: 'HomeShortsSectionData' }, sectionItems: { items: [plItem(idA, 'Pinned One'), plItem(idB, 'Pinned Two')] } },
+              { data: { __typename: 'HomeGenericSectionData', title: { transformedLabel: 'Chill' } }, sectionItems: { items: [plItem(idC, 'Chill Hits'), plItem(idD, 'Lo-Fi')] } },
+              { data: { __typename: 'HomeGenericSectionData', title: { transformedLabel: 'To get you started' } }, sectionItems: { items: [plItem(idA, 'Pinned One')] } },
+              { data: { __typename: 'HomeGenericSectionData', title: { transformedLabel: 'Suggested artists' } }, sectionItems: { items: [artistItem(idA, 'Tame Impala'), artistItem(idE, 'Daft Punk')] } },
+              { data: { __typename: 'HomeGenericSectionData', title: { transformedLabel: 'More like Tame Impala' } }, sectionItems: { items: [plItem(idC, 'Tame Mix'), plItem(idD, 'Psych Rock')] } },
+              { data: { __typename: 'HomeGenericSectionData', title: { transformedLabel: 'Quick track picks' } }, sectionItems: { items: [trackItem(idA, 'S1'), trackItem(idB, 'S2'), trackItem(idC, 'S3'), trackItem(idD, 'S4')] } },
+              { data: { __typename: 'HomeRecentlyPlayedSectionData', title: { transformedLabel: 'Recently played' } }, sectionItems: { items: [plItem(idB, 'Pinned Two'), plItem(idC, 'Recent Album')] } },
+            ]
+          }
+        }
+      }
+    }
+  };
+  const shelves = homeShelves(root);
+  assert.deepEqual(
+    shelves.map(s => [s.title, s.layout]),
+    [
+      ['Good evening', 'ROWS_GRID'],
+      ['Recently played', 'CARDS'],
+      ['More like Tame Impala', 'CARDS'],
+      ['Quick track picks', 'ROWS_GRID'],
+      ['Suggested artists', 'CARDS'],
+      ['Chill', 'CARDS'],
+    ],
+  );
+  assert.ok(shelves[0].items.length >= 4 && shelves[0].items.length <= 8);
+});

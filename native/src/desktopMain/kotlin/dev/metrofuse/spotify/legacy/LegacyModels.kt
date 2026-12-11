@@ -71,6 +71,11 @@ data class ArtistItem(
     override val explicit: Boolean get() = false
 }
 
+enum class HomeSectionLayout {
+    CARDS,
+    ROWS_GRID,
+}
+
 data class HomePage(
     val chips: List<String>?,
     val sections: List<Section>,
@@ -81,6 +86,7 @@ data class HomePage(
         val label: String?,
         val thumbnail: String?,
         val items: List<YTItem>,
+        val layout: HomeSectionLayout = HomeSectionLayout.CARDS,
     )
 }
 
@@ -97,6 +103,7 @@ data class ExternalPlaylistPage(
     val playlist: PlaylistItem,
     val songs: List<SongItem>,
     val continuation: String? = null,
+    val complete: Boolean = false,
 )
 
 data class MediaMetadata(
