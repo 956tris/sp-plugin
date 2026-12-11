@@ -5,6 +5,8 @@ import dev.metrofuse.api.PlaybackState
 import dev.metrofuse.api.LyricsRequest
 import dev.metrofuse.api.PluginContext
 import dev.metrofuse.api.PluginSettings
+import dev.metrofuse.api.RecommendationProvider
+import dev.metrofuse.api.RecommendationRequest
 import dev.metrofuse.api.Track
 import dev.metrofuse.api.TrackIdentity
 import dev.metrofuse.api.WebLoginRequest
@@ -807,5 +809,32 @@ class SpotifyProtocolTest {
         )
         assertFalse(completeWithSkippedUnavailable.isSuspiciousThirtySongSpotifyPlaylistPage())
         assertTrue(completeWithSkippedUnavailable.isCompleteSpotifyPlaylistPage())
+    }
+
+    @Test fun catalogImplementsRecommendationProviderAndGeneratedQueueAllowsConnectSync() = runBlocking {
+        val contextType = PluginContext::class.java
+        val context = contextType.cast(
+            Proxy.newProxyInstance(contextType.classLoader, arrayOf(contextType)) { _, method, _ ->
+                error("Unexpected host call while signed out: ${method.name}")
+            },
+        )
+        val catalog = SpotifyCatalog(SpotifyPlugin(), context)
+        assertTrue(catalog is RecommendationProvider)
+        val signedOutResult = catalog.recommendations(RecommendationRequest(TrackIdentity("spotify:track:$first")))
+        assertTrue(signedOutResult.tracks.isEmpty())
+
+        val current = Track("metrofuse:metrofuse.spotify:spotify:track:$first", "Current", "Artist", "Album", 180_000)
+        val rec1 = Track("metrofuse:metrofuse.spotify:spotify:track:$second", "Rec 1", "Artist", "Album", 200_000)
+        val manual = Track("metrofuse:metrofuse.spotify:spotify:track:${"3".repeat(22)}", "Manual", "Artist", "Album", 210_000)
+        val generatedQueueState = PlaybackState(current, playing = true, position = 0, queue = listOf(current, rec1)).apply {
+            currentIndex = 0
+        }
+        assertFalse(canImportSpotifyQueue(generatedQueueState, importedQueue = null))
+        assertTrue(canImportSpotifyQueue(generatedQueueState, importedQueue = null, generatedTrackIds = setOf(rec1.id)))
+
+        val manualQueueState = PlaybackState(current, playing = true, position = 0, queue = listOf(current, manual)).apply {
+            currentIndex = 0
+        }
+        assertFalse(canImportSpotifyQueue(manualQueueState, importedQueue = null, generatedTrackIds = setOf(rec1.id)))
     }
 }

@@ -38,7 +38,11 @@ private fun hasProtectedQueueExtras(track: Track): Boolean =
         isProtectedQueueContext(track.extras["queueContext"]) ||
         !track.extras["playlistId"].isNullOrBlank()
 
-internal fun canImportSpotifyQueue(playback: PlaybackState, importedQueue: List<String>?): Boolean {
+internal fun canImportSpotifyQueue(
+    playback: PlaybackState,
+    importedQueue: List<String>?,
+    generatedTrackIds: Set<String> = emptySet(),
+): Boolean {
     if (playback.track.id.isBlank() || hasProtectedQueueExtras(playback.track)) return false
     val queue = playback.queue
     if (queue.isEmpty()) return false
@@ -60,7 +64,19 @@ internal fun canImportSpotifyQueue(playback: PlaybackState, importedQueue: List<
         return false
     }
     if (queue.size <= 1) return true
-    return importedQueue != null && queue.map(Track::id) == importedQueue
+    if (importedQueue != null && queue.map(Track::id) == importedQueue) return true
+    if (generatedTrackIds.isNotEmpty()) {
+        val upcoming =
+            if (idx != null) {
+                queue.drop(idx + 1)
+            } else {
+                queue.filter { it.id != playback.track.id }
+            }
+        if (upcoming.isNotEmpty() && upcoming.all { it.id in generatedTrackIds }) {
+            return true
+        }
+    }
+    return false
 }
 
 internal interface HistoryActions {
@@ -167,6 +183,31 @@ internal class SpotifyPlaybackHistory(
     private val queueMutex = Mutex()
     @Volatile
     private var importedQueue: List<String>? = null
+    private val generatedTrackLock = Any()
+    private val generatedQueueTrackIds = LinkedHashSet<String>()
+
+    fun noteGeneratedQueueTracks(trackIds: Collection<String>) {
+        if (trackIds.isEmpty()) return
+        synchronized(generatedTrackLock) {
+            for (id in trackIds) {
+                if (id.isNotBlank()) {
+                    generatedQueueTrackIds.remove(id)
+                    generatedQueueTrackIds.add(id)
+                }
+            }
+            while (generatedQueueTrackIds.size > 500) {
+                val iterator = generatedQueueTrackIds.iterator()
+                if (!iterator.hasNext()) break
+                iterator.next()
+                iterator.remove()
+            }
+        }
+    }
+
+    private fun generatedTrackSnapshot(): Set<String> =
+        synchronized(generatedTrackLock) {
+            if (generatedQueueTrackIds.isEmpty()) emptySet() else generatedQueueTrackIds.toSet()
+        }
 
     init {
         SpotifyCanvasClient.setClusterUpdateListener { trackId ->
@@ -183,7 +224,7 @@ internal class SpotifyPlaybackHistory(
         accountScope.launch {
             var lastTrackChangeAtMs = 0L
             combine(context.player.state, context.settings.values) { playback, settings ->
-                if (!canImportSpotifyQueue(playback, importedQueue) && playback.track.id.isNotBlank()) {
+                if (!canImportSpotifyQueue(playback, importedQueue, generatedTrackSnapshot()) && playback.track.id.isNotBlank()) {
                     importedQueue = null
                 }
                 Triple(playback.track.id, playback.playbackInstanceId, settings["queueSyncEnabled"]?.jsonPrimitive?.booleanOrNull == true)
@@ -291,7 +332,7 @@ internal class SpotifyPlaybackHistory(
         if ("replaceUpcomingQueue" !in player.capabilities || !queueSyncEnabled() || snapshot.track.id.isBlank()) {
             return@withLock false
         }
-        if (!canImportSpotifyQueue(snapshot, importedQueue)) {
+        if (!canImportSpotifyQueue(snapshot, importedQueue, generatedTrackSnapshot())) {
             importedQueue = null
             return@withLock false
         }
@@ -307,7 +348,7 @@ internal class SpotifyPlaybackHistory(
         if (!queueSyncEnabled() || value.playbackInstanceId != snapshot.playbackInstanceId ||
             value.track.id != snapshot.track.id || value.currentIndex != snapshot.currentIndex
         ) return@withLock false
-        if (!canImportSpotifyQueue(value, importedQueue)) {
+        if (!canImportSpotifyQueue(value, importedQueue, generatedTrackSnapshot())) {
             importedQueue = null
             return@withLock false
         }
@@ -336,6 +377,9 @@ internal class SpotifyPlaybackHistory(
 
     fun close() {
         stopProtocol()
+        synchronized(generatedTrackLock) {
+            generatedQueueTrackIds.clear()
+        }
         accountScope.cancel()
     }
 }

@@ -39,6 +39,10 @@ class SpotifyPlugin :
     internal suspend fun <T> accountIfSignedIn(block: suspend (String) -> T): T? =
         cookie?.let { account(it, block) }
 
+    internal fun noteGeneratedQueueTracks(trackIds: Collection<String>) {
+        history?.noteGeneratedQueueTracks(trackIds)
+    }
+
     private suspend fun <T> account(snapshot: String, block: suspend (String) -> T): T {
         val value = block(snapshot)
         if (cookie !== snapshot) throw CancellationException("Spotify account changed")

@@ -3585,115 +3585,149 @@ object SpotifyCanvasClient {
                                 firstIndex = candidates.size,
                             )
                     } else {
-                        existing.score += rank
-                        existing.sources += source
+                        if ((existing.song.duration ?: 0) <= 0 && (item.duration ?: 0) > 0) {
+                            candidates[key] =
+                                RankedSpotifyRecommendation(
+                                    song = item,
+                                    score = existing.score + rank,
+                                    sources = (existing.sources + source).toMutableSet(),
+                                    firstIndex = existing.firstIndex,
+                                )
+                        } else {
+                            existing.score += rank
+                            existing.sources += source
+                        }
                     }
                 }
         }
 
-        suspend fun appendRecommendations(
+        suspend fun fetchRecommendations(
             source: String,
-            weight: Int,
             block: suspend () -> List<SongItem>,
-        ) {
-            val results =
-                runCatching { block() }
-                    .onFailure { error ->
-                        Timber.w(error, "Spotify recommendation source failed: %s", source)
-                    }.getOrDefault(emptyList())
+        ): List<SongItem> =
+            runCatching { block() }
+                .onFailure { error ->
+                    if (error is CancellationException) throw error
+                    Timber.w(error, "Spotify recommendation source failed: %s", source)
+                }.getOrDefault(emptyList())
 
-            appendRankedRecommendations(source, weight, results)
-        }
+        val (inspiredMix, extenderV2, radioApollo) =
+            coroutineScope {
+                val inspiredDeferred =
+                    async(Dispatchers.IO) {
+                        fetchRecommendations("inspired-by mix") {
+                            resolveInspiredByMixRecommendations(
+                                seedUri = seedUri,
+                                normalizedCookie = normalizedCookie,
+                                limit = targetLimit,
+                            )
+                        }
+                    }
+                val extenderDeferred =
+                    async(Dispatchers.IO) {
+                        fetchRecommendations("playlist extender v2") {
+                            resolvePlaylistExtenderV2Recommendations(
+                                seedUri = seedUri,
+                                contextUris = contextUris,
+                                trackIds = trackIds,
+                                normalizedCookie = normalizedCookie,
+                                title = title,
+                                limit = targetLimit,
+                            )
+                        }
+                    }
+                val apolloDeferred =
+                    async(Dispatchers.IO) {
+                        fetchRecommendations("radio apollo") {
+                            resolveRadioApolloRecommendations(
+                                seedUri = seedUri,
+                                normalizedCookie = normalizedCookie,
+                                limit = targetLimit,
+                            )
+                        }
+                    }
+                Triple(inspiredDeferred.await(), extenderDeferred.await(), apolloDeferred.await())
+            }
 
-        appendRecommendations("inspired-by mix", 120) {
-            resolveInspiredByMixRecommendations(
-                seedUri = seedUri,
-                normalizedCookie = normalizedCookie,
-                limit = targetLimit,
-            )
-        }
-        appendRecommendations("playlist extender v2", 115) {
-            resolvePlaylistExtenderV2Recommendations(
-                seedUri = seedUri,
-                contextUris = contextUris,
-                trackIds = trackIds,
-                normalizedCookie = normalizedCookie,
-                title = title,
-                limit = targetLimit,
-            )
-        }
-        appendRecommendations("daily mix", 105) {
-            resolveDailyMixRecommendations(
-                seedUri = seedUri,
-                normalizedCookie = normalizedCookie,
-                limit = targetLimit,
-            )
-        }
-        appendRecommendations("playlist top genres", 100) {
-            resolvePlaylistTopGenreRecommendations(
-                contextUris = contextUris,
-                normalizedCookie = normalizedCookie,
-                title = title,
-                limit = targetLimit,
-            )
-        }
-        appendRecommendations("playlist extender", 90) {
-            resolvePlaylistExtenderRecommendations(
-                seedUri = seedUri,
-                trackIds = trackIds,
-                normalizedCookie = normalizedCookie,
-                title = title,
-                limit = targetLimit,
-            )
-        }
-        appendRecommendations("assisted curation", 85) {
-            resolveAssistedCurationRecommendations(
-                seedUri = seedUri,
-                normalizedCookie = normalizedCookie,
-                limit = targetLimit,
-            )
-        }
-        appendRecommendations("assisted curation search", 80) {
-            resolveAssistedCurationSearchRecommendations(
-                seedUri = seedUri,
-                normalizedCookie = normalizedCookie,
-                limit = targetLimit,
-            )
-        }
-        appendRecommendations("radio apollo", 75) {
-            resolveRadioApolloRecommendations(
-                seedUri = seedUri,
-                normalizedCookie = normalizedCookie,
-                limit = targetLimit,
-            )
-        }
-        appendRecommendations("external integration recs", 70) {
-            resolveExternalIntegrationRecommendations(
-                seedUri = seedUri,
-                normalizedCookie = normalizedCookie,
-                limit = targetLimit,
-            )
-        }
-        appendRecommendations("recommendations api", 65) {
-            resolveSpotifyWebRecommendations(
-                seedId = seedId,
-                trackIds = trackIds,
-                normalizedCookie = normalizedCookie,
-                limit = targetLimit,
-            )
-        }
-        appendRecommendations("related artists", 45) {
-            resolveRelatedArtistRecommendations(
-                seedId = seedId,
-                normalizedCookie = normalizedCookie,
-                limit = targetLimit,
-            )
-        }
-        appendRecommendations("taste fallback", 25) {
-            resolveTasteFallbackRecommendations(
-                normalizedCookie = normalizedCookie,
-                limit = targetLimit,
-            )
+        appendRankedRecommendations("inspired-by mix", 120, inspiredMix)
+        appendRankedRecommendations("playlist extender v2", 115, extenderV2)
+        appendRankedRecommendations("radio apollo", 110, radioApollo)
+
+        if (webPlayerRecommendations.size + candidates.size < minOf(targetLimit, 15)) {
+            suspend fun appendRecommendations(
+                source: String,
+                weight: Int,
+                block: suspend () -> List<SongItem>,
+            ) {
+                appendRankedRecommendations(source, weight, fetchRecommendations(source, block))
+            }
+
+            appendRecommendations("daily mix", 105) {
+                resolveDailyMixRecommendations(
+                    seedUri = seedUri,
+                    normalizedCookie = normalizedCookie,
+                    limit = targetLimit,
+                )
+            }
+            appendRecommendations("playlist top genres", 100) {
+                resolvePlaylistTopGenreRecommendations(
+                    contextUris = contextUris,
+                    normalizedCookie = normalizedCookie,
+                    title = title,
+                    limit = targetLimit,
+                )
+            }
+            appendRecommendations("playlist extender", 90) {
+                resolvePlaylistExtenderRecommendations(
+                    seedUri = seedUri,
+                    trackIds = trackIds,
+                    normalizedCookie = normalizedCookie,
+                    title = title,
+                    limit = targetLimit,
+                )
+            }
+            appendRecommendations("assisted curation", 85) {
+                resolveAssistedCurationRecommendations(
+                    seedUri = seedUri,
+                    normalizedCookie = normalizedCookie,
+                    limit = targetLimit,
+                )
+            }
+            appendRecommendations("assisted curation search", 80) {
+                resolveAssistedCurationSearchRecommendations(
+                    seedUri = seedUri,
+                    normalizedCookie = normalizedCookie,
+                    limit = targetLimit,
+                )
+            }
+            appendRecommendations("external integration recs", 70) {
+                resolveExternalIntegrationRecommendations(
+                    seedUri = seedUri,
+                    normalizedCookie = normalizedCookie,
+                    limit = targetLimit,
+                )
+            }
+            appendRecommendations("recommendations api", 65) {
+                resolveSpotifyWebRecommendations(
+                    seedId = seedId,
+                    trackIds = trackIds,
+                    normalizedCookie = normalizedCookie,
+                    limit = targetLimit,
+                )
+            }
+            appendRecommendations("related artists", 45) {
+                resolveRelatedArtistRecommendations(
+                    seedId = seedId,
+                    normalizedCookie = normalizedCookie,
+                    limit = targetLimit,
+                )
+            }
+            appendRecommendations("taste fallback", 25) {
+                resolveTasteFallbackRecommendations(
+                    normalizedCookie = normalizedCookie,
+                    limit = targetLimit,
+                )
+            }
         }
 
         val rankedRecommendations =
@@ -4041,6 +4075,23 @@ object SpotifyCanvasClient {
                 normalizedCookie = normalizedCookie,
                 operation = "Spotify inspired-by mix",
             )
+        val playlistUri =
+            page
+                .array("mediaItems")
+                .orEmpty()
+                .firstNotNullOfOrNull { element ->
+                    element.obj?.string("uri")?.spotifyPlaylistUri()
+                }
+        if (playlistUri != null) {
+            val playlistSongs =
+                runCatching {
+                    resolvePlaylist(playlistUri, normalizedCookie)?.songs.orEmpty()
+                }.getOrDefault(emptyList())
+                    .filterNot { it.id.equals(seedUri, ignoreCase = true) }
+                    .distinctBy { it.id.spotifyTrackId() ?: it.id }
+                    .take(limit)
+            if (playlistSongs.isNotEmpty()) return playlistSongs
+        }
         return page
             .spotifyTrackSongs(limit)
             .ifEmpty { hydrateSpotifyTrackIdsFromJson(page, normalizedCookie, limit) }
@@ -4187,6 +4238,27 @@ object SpotifyCanvasClient {
         normalizedCookie: String,
         limit: Int,
     ): List<SongItem> {
+        val stationPage =
+            runCatching {
+                spotifySpClientGet(
+                    url =
+                        SPOTIFY_WEBGATE_URL
+                            .toHttpUrl()
+                            .newBuilder()
+                            .addPathSegments("radio-apollo/v3/stations")
+                            .addPathSegment(seedUri)
+                            .addQueryParameter("count", limit.coerceIn(1, 50).toString())
+                            .addQueryParameter("autoplay", "true")
+                            .build(),
+                    normalizedCookie = normalizedCookie,
+                    operation = "Spotify radio station recommendations",
+                )
+            }.onFailure { error ->
+                Timber.w(error, "Spotify radio station failed")
+            }.getOrNull()
+        val stationTracks = stationPage?.parseRadioApolloStationTracks(limit).orEmpty()
+        if (stationTracks.isNotEmpty()) return stationTracks
+
         val paths = listOf("radio-apollo/v5/all", "radio-apollo/v3/all")
         val seedUris =
             listOf(
@@ -4229,6 +4301,54 @@ object SpotifyCanvasClient {
             }
         }
     }
+
+    private fun JsonObject.parseRadioApolloStationTracks(limit: Int): List<SongItem> =
+        array("tracks")
+            .orEmpty()
+            .asSequence()
+            .mapNotNull { element ->
+                val obj = element.obj ?: return@mapNotNull null
+                val uri = obj.string("uri") ?: return@mapNotNull null
+                val trackId = uri.spotifyTrackId() ?: return@mapNotNull null
+                val meta = obj.obj("metadata")
+                val title = meta?.string("title") ?: obj.string("name") ?: return@mapNotNull null
+                val artistName = meta?.string("artist_name").orEmpty()
+                val artistId =
+                    (meta?.string("artist_uri") ?: obj.string("artist_uri"))
+                        ?.substringAfterLast(':')
+                val artists =
+                    if (artistName.isNotBlank()) {
+                        listOf(Artist(name = artistName, id = artistId?.let { "spotify:artist:$it" }))
+                    } else {
+                        emptyList()
+                    }
+                val albumTitle = meta?.string("album_title").orEmpty()
+                val albumId = obj.string("album_uri")?.substringAfterLast(':')
+                val imageUrl =
+                    meta
+                        ?.string("image_url")
+                        ?.let { raw ->
+                            if (raw.startsWith("spotify:image:", ignoreCase = true)) {
+                                SPOTIFY_IMAGE_CDN_URL + raw.substringAfter("spotify:image:", "")
+                            } else {
+                                raw
+                            }
+                        }.orEmpty()
+                val durationMs =
+                    meta?.string("duration")?.toLongOrNull()
+                        ?: obj.long("duration_ms")
+                SongItem(
+                    id = "spotify:track:$trackId",
+                    title = title,
+                    artists = artists,
+                    album = albumTitle.takeIf { it.isNotBlank() }?.let { Album(it, albumId?.let { id -> "spotify:album:$id" } ?: "") },
+                    duration = durationMs?.div(1000)?.toInt(),
+                    thumbnail = imageUrl,
+                    explicit = meta?.string("is_explicit").equals("true", ignoreCase = true),
+                )
+            }.distinctBy { it.id.spotifyTrackId() ?: it.id }
+            .take(limit)
+            .toList()
 
     private suspend fun resolveExternalIntegrationRecommendations(
         seedUri: String,
@@ -7385,21 +7505,19 @@ object SpotifyCanvasClient {
         normalizedCookie: String,
         operation: String,
     ): JsonObject =
-        withContext(Dispatchers.IO) {
-            val request =
-                Request
-                    .Builder()
-                    .url(url)
-                    .header("User-Agent", DESKTOP_USER_AGENT)
-                    .header("Accept", "application/json")
-                    .header("Cookie", normalizedCookie)
-                    .header("Authorization", "Bearer ${ensureToken(normalizedCookie)}")
-                    .get()
-                    .build()
-
-            client.newCall(request).execute().use { response ->
-                json.parseToJsonElement(response.requireBody(operation)).jsonObject
-            }
+        executeSpClientJson(
+            normalizedCookie = normalizedCookie,
+            operation = operation,
+        ) { bearer, _ ->
+            Request
+                .Builder()
+                .url(url)
+                .header("User-Agent", DESKTOP_WEB_USER_AGENT)
+                .header("Accept", "application/json")
+                .header("Cookie", normalizedCookie)
+                .header("Authorization", "Bearer $bearer")
+                .get()
+                .build()
         }
 
     private suspend fun spotifySpClientPost(
@@ -7407,24 +7525,45 @@ object SpotifyCanvasClient {
         normalizedCookie: String,
         operation: String,
         body: RequestBody,
+    ): JsonObject =
+        executeSpClientJson(
+            normalizedCookie = normalizedCookie,
+            operation = operation,
+        ) { bearer, clientToken ->
+            Request
+                .Builder()
+                .url(url)
+                .header("User-Agent", DESKTOP_WEB_USER_AGENT)
+                .header("Accept", "application/json")
+                .header("Content-Type", "application/json")
+                .header("Cookie", normalizedCookie)
+                .header("Authorization", "Bearer $bearer")
+                .apply { clientToken?.let { header("client-token", it) } }
+                .post(body)
+                .build()
+        }
+
+    private suspend fun executeSpClientJson(
+        normalizedCookie: String,
+        operation: String,
+        buildRequest: (bearer: String, clientToken: String?) -> Request,
     ): JsonObject {
         val resolvedClientToken = ensureClientTokenBestEffort(normalizedCookie)
+        val webBearer =
+            runCatching { ensureWebToken(normalizedCookie) }
+                .getOrNull()
+        val initialBearer = webBearer ?: ensureToken(normalizedCookie)
         return withContext(Dispatchers.IO) {
-            val request =
-                Request
-                    .Builder()
-                    .url(url)
-                    .header("User-Agent", DESKTOP_USER_AGENT)
-                    .header("Accept", "application/json")
-                    .header("Content-Type", "application/json")
-                    .header("Cookie", normalizedCookie)
-                    .header("Authorization", "Bearer ${ensureToken(normalizedCookie)}")
-                    .apply { resolvedClientToken?.let { header("client-token", it) } }
-                    .post(body)
-                    .build()
-
-            client.newCall(request).execute().use { response ->
-                json.parseToJsonElement(response.requireBody(operation)).jsonObject
+            client.newCall(buildRequest(initialBearer, resolvedClientToken)).execute().use { response ->
+                if ((response.code == 401 || response.code == 403) && webBearer != null) {
+                    response.close()
+                    val fallbackBearer = ensureToken(normalizedCookie)
+                    client.newCall(buildRequest(fallbackBearer, resolvedClientToken)).execute().use { retryResponse ->
+                        json.parseToJsonElement(retryResponse.requireBody(operation)).jsonObject
+                    }
+                } else {
+                    json.parseToJsonElement(response.requireBody(operation)).jsonObject
+                }
             }
         }
     }
@@ -10015,7 +10154,7 @@ object SpotifyCanvasClient {
     ): List<SongItem> {
         val trackIds = page.collectSpotifyTrackIds(limit)
         if (trackIds.isEmpty()) return emptyList()
-        val hydrated = hydrateSpotifyTrackIds(trackIds, normalizedCookie, ::ensureToken)
+        val hydrated = hydrateSpotifyTrackIds(trackIds, normalizedCookie, ::ensureWebToken)
         return trackIds
             .asSequence()
             .mapNotNull { hydrated[it] }

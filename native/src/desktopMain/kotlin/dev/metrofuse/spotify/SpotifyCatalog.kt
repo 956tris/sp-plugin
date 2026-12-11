@@ -3,6 +3,8 @@ package dev.metrofuse.spotify
 import dev.metrofuse.api.*
 import dev.metrofuse.spotify.legacy.AlbumItem
 import dev.metrofuse.spotify.legacy.ArtistItem
+import dev.metrofuse.spotify.legacy.Artist
+import dev.metrofuse.spotify.legacy.MediaMetadata
 import dev.metrofuse.spotify.legacy.PlaylistItem
 import dev.metrofuse.spotify.legacy.SongItem
 import dev.metrofuse.spotify.legacy.SpotifyArtistOverview
@@ -11,11 +13,15 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.*
 
+private val SPOTIFY_TRACK_ID_EXTRACT_REGEX =
+    Regex("""(?:spotify:track:|open\.spotify\.com/track/)([A-Za-z0-9]{22})|^([A-Za-z0-9]{22})$""")
+
 internal class SpotifyCatalog(
     private val plugin: SpotifyPlugin,
     private val context: PluginContext,
 ) : SearchProvider,
     CatalogProvider,
+    RecommendationProvider,
     LibraryProvider,
     MetadataSource,
     LyricsProvider {
@@ -97,6 +103,88 @@ internal class SpotifyCatalog(
                 page.playlist.playlist(page.songs.map { it.track(contextUri) })
             }
         }
+
+    override suspend fun recommendations(request: RecommendationRequest): RecommendationResult =
+        plugin.accountIfSignedIn { cookie ->
+            val continuationSeed =
+                request.continuation?.let { cursor ->
+                    require(cursor.startsWith("spotify-recs:") && cursor.length < 120) { "INVALID_CONTINUATION" }
+                    extractTrackId(cursor.removePrefix("spotify-recs:"))
+                        ?: error("INVALID_CONTINUATION")
+                }
+            val playerTrack = context.player.state.value.track
+            val canonicalClean = request.identity.canonicalId.removePrefix("metrofuse:metrofuse.spotify:")
+            val matchesPlayerTrack =
+                playerTrack.id.isNotBlank() &&
+                    (
+                        playerTrack.id.removePrefix("metrofuse:metrofuse.spotify:") == canonicalClean ||
+                            (
+                                !request.identity.identifiers["spotify"].isNullOrBlank() &&
+                                    playerTrack.extras["spotify.uri"] == request.identity.identifiers["spotify"]
+                            )
+                    )
+            var seedId =
+                continuationSeed
+                    ?: extractTrackId(request.identity.identifiers["spotify"])
+                    ?: extractTrackId(request.identity.canonicalId)
+                    ?: playerTrack.takeIf { matchesPlayerTrack }?.extras?.get("spotify.uri")?.let(::extractTrackId)
+            if (seedId == null && continuationSeed == null && matchesPlayerTrack) {
+                val resolvedUri = SpotifyCanvasClient.resolveTrackUriForMix(playerTrack.legacy(), cookie)
+                seedId = extractTrackId(resolvedUri)
+            }
+            if (seedId == null) return@accountIfSignedIn RecommendationResult(emptyList())
+
+            val seedUri = "spotify:track:$seedId"
+            val seedMeta =
+                if (matchesPlayerTrack && request.continuation == null) {
+                    playerTrack.legacy().copy(id = seedUri)
+                } else {
+                    MediaMetadata(
+                        id = seedUri,
+                        title = playerTrack.takeIf { matchesPlayerTrack }?.title.orEmpty(),
+                        artists =
+                            playerTrack
+                                .takeIf { matchesPlayerTrack && it.artist.isNotBlank() }
+                                ?.let { listOf(Artist(it.artist)) }
+                                ?: emptyList(),
+                        duration = 0,
+                    )
+                }
+            val limit = request.limit.coerceIn(1, 50)
+            val cachedQueue =
+                if (request.continuation == null) {
+                    SpotifyCanvasClient
+                        .resolveWebPlayerQueue(seedMeta, cookie, limit = limit, refresh = false)
+                        ?.filterNot { it.id.equals(seedUri, ignoreCase = true) }
+                        ?.takeIf { it.size >= minOf(limit, 5) }
+                } else {
+                    null
+                }
+            val songs =
+                cachedQueue
+                    ?: SpotifyCanvasClient.resolveAutoplayRecommendations(
+                        mediaMetadata = seedMeta,
+                        cookie = cookie,
+                        limit = limit,
+                    )
+            val tracks = songs.map { song -> song.track() }
+            plugin.noteGeneratedQueueTracks(tracks.flatMap { track -> listOf(track.id, track.owned().id) })
+            val nextSeed =
+                tracks
+                    .asReversed()
+                    .firstNotNullOfOrNull { track -> extractTrackId(track.id)?.takeUnless { it == seedId } }
+            RecommendationResult(
+                tracks = tracks,
+                continuation = nextSeed?.let { "spotify-recs:$it" },
+            )
+        } ?: RecommendationResult(emptyList())
+
+    private fun extractTrackId(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val cleaned = raw.trim().removePrefix("metrofuse:metrofuse.spotify:")
+        val match = SPOTIFY_TRACK_ID_EXTRACT_REGEX.find(cleaned) ?: return null
+        return match.groupValues[1].ifBlank { match.groupValues[2] }.takeIf { it.isNotBlank() }
+    }
 
     override suspend fun library(request: LibraryRequest): LibraryPage =
         plugin.account {

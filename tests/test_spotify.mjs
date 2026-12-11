@@ -802,3 +802,77 @@ test('homeShelves structures Spotify mobile shortcuts grid, suppresses 1-item du
   );
   assert.ok(shelves[0].items.length >= 4 && shelves[0].items.length <= 8);
 });
+
+test('recommendations fetches inspiredby-mix, extender v2, and radio-apollo in parallel without duplicating seed or stale manual queues', async () => {
+  const plId = '6666666666666666666666';
+  const recA = '7777777777777777777777', recB = '8888888888888888888888', recC = '9999999999999999999999';
+  const calls = [];
+  const session = ready(async req => {
+    calls.push(req.url);
+    if (req.url.includes('inspiredby-mix')) return response({ mediaItems: [{ uri: 'spotify:playlist:' + plId }] });
+    if (req.url.includes('playlistextender/v2/extendp')) {
+      return response({
+        recommendedTracks: [
+          {
+            id: recB,
+            originalId: 'spotify:track:' + recB,
+            name: 'Extender Track',
+            artists: [{ id: OTHER, name: 'Artist B' }],
+            album: { id: OTHER, name: 'Album B', largeImageUrl: 'https://i.scdn.co/image/' + recB },
+            duration: 215000,
+            explicit: true,
+          }
+        ]
+      });
+    }
+    if (req.url.includes('radio-apollo/v3/stations')) {
+      return response({
+        tracks: [
+          { uri: URI, name: 'Seed Echo', metadata: { title: 'Seed Echo', artist_name: 'Artist', album_title: 'Album', image_url: 'spotify:image:ab67616d0000b273' + '1'.repeat(24) } },
+          { uri: 'spotify:track:' + recC, name: 'Apollo Track', album_uri: 'spotify:album:' + OTHER, metadata: { title: 'Apollo Track', artist_name: 'Artist C', album_title: 'Album C', image_url: 'spotify:image:ab67616d0000b273' + '2'.repeat(24) } },
+        ]
+      });
+    }
+    throw Error('Unexpected HTTP: ' + req.url);
+  });
+  session.clientToken = async () => 'ct';
+  session.graph = async op => {
+    if (op === 'fetchPlaylist') {
+      return {
+        data: {
+          playlistV2: {
+            uri: 'spotify:playlist:' + plId,
+            name: 'Song Radio',
+            ownerV2: { data: { name: 'Spotify' } },
+            content: {
+              totalCount: 1,
+              items: [{
+                itemV2: {
+                  data: {
+                    uri: 'spotify:track:' + recA,
+                    name: 'Mix Track',
+                    trackDuration: { totalMilliseconds: 192000 },
+                    artists: { items: [{ profile: { name: 'Artist A' }, uri: 'spotify:artist:' + OTHER }] },
+                    albumOfTrack: { uri: 'spotify:album:' + OTHER, name: 'Album A', coverArt: { sources: [{ url: 'https://i.scdn.co/image/' + recA, width: 640 }] } }
+                  }
+                }
+              }]
+            }
+          }
+        }
+      };
+    }
+    throw Error('Unexpected op ' + op);
+  };
+  const catalog = new SpotifyCatalog(session);
+  const res = await catalog.recommendations({ identity: { canonicalId: 'metrofuse:metrofuse.spotify:' + URI }, limit: 10 });
+  assert.deepEqual(res.tracks.map(t => t.id), ['spotify:track:' + recA, 'spotify:track:' + recB, 'spotify:track:' + recC]);
+  assert.equal(res.tracks[0].duration, 192000);
+  assert.equal(res.tracks[1].duration, 215000);
+  assert.equal(res.tracks[1].artwork, 'https://i.scdn.co/image/' + recB);
+  assert.equal(res.tracks[0].extras['spotify.contextUri'], undefined);
+  assert.equal(res.continuation, 'spotify-recs:' + recC);
+  assert.ok(calls.some(u => u.includes('inspiredby-mix')));
+  assert.ok(calls.some(u => u.includes('playlistextender/v2/extendp')));
+  assert.ok(calls.some(u => u.includes('radio-apollo/v3/stations')));
+});

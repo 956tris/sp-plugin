@@ -4,6 +4,16 @@ import {SpotifyCatalog,entityId} from './modules/catalog.js';
 import {SpotifyWebPlayer,isPlaylistContext,isProtectedQueueContext} from './modules/webplayer.js';
 let host,session,catalog,webplayer,unsubscribe,lastQueueOccurrence,lastQueueKey,lastQueueRefresh=0,lastQueueComplete=false,lastClusterPushSeen=0,importedQueue;
 let pendingPlayback=null,playbackWaiters=[],pumpingPlayback=false;
+const generatedQueueIds=new Set();
+
+function noteGeneratedTracks(tracks=[]) {
+  for(const item of tracks) {
+    for(const id of [item?.id,ownTrack(item)?.id]) {
+      if(typeof id==='string'&&id){generatedQueueIds.delete(id);generatedQueueIds.add(id);}
+    }
+  }
+  while(generatedQueueIds.size>500)generatedQueueIds.delete(generatedQueueIds.values().next().value);
+}
 
 function samePlaybackTarget(a,b) {
   return a?.track?.id===b?.track?.id&&a?.playbackInstanceId===b?.playbackInstanceId&&a?.currentIndex===b?.currentIndex;
@@ -46,7 +56,12 @@ function canImportQueue(playback) {
   }
   if(queue.some(t=>isPlaylistContext(t?.extras?.['spotify.contextUri'])||isPlaylistContext(t?.extras?.contextUri)||isPlaylistContext(t?.extras?.queueContext)||Boolean(t?.extras?.playlistId&&String(t.extras.playlistId).trim())))return false;
   if(queue.length<=1)return true;
-  return Boolean(importedQueue&&queue.length===importedQueue.length&&queue.every((t,i)=>t.id===importedQueue[i]));
+  if(importedQueue&&queue.length===importedQueue.length&&queue.every((t,i)=>t.id===importedQueue[i]))return true;
+  if(generatedQueueIds.size) {
+    const upcoming=idx>=0?queue.slice(idx+1):queue.filter(t=>t?.id!==playback.track.id);
+    if(upcoming.length&&upcoming.every(t=>generatedQueueIds.has(t?.id)))return true;
+  }
+  return false;
 }
 async function playbackChanged(playback,revision,isSuperseded=()=>false) {
   if(!session.cookie||revision!==session.revision)return;
@@ -121,12 +136,12 @@ globalThis.plugin={
     host=context;session=new SpotifySession(host);catalog=new SpotifyCatalog(session);webplayer=new SpotifyWebPlayer(session,catalog);
     host.login({request:async()=>loginRequest,ui:async()=>loginUi,
       login:async credentials=>{
-        session.clear();clearPendingPlayback();lastQueueOccurrence=null;lastQueueKey=null;lastQueueRefresh=0;lastQueueComplete=false;lastClusterPushSeen=0;importedQueue=null;catalog.clearCache();await webplayer.reset();
+        session.clear();clearPendingPlayback();lastQueueOccurrence=null;lastQueueKey=null;lastQueueRefresh=0;lastQueueComplete=false;lastClusterPushSeen=0;importedQueue=null;generatedQueueIds.clear();catalog.clearCache();await webplayer.reset();
         const state=await session.verify(credentials?.values?.cookie);host.loginState(state);return state;
-      },logout:async()=>{session.clear();clearPendingPlayback();lastQueueOccurrence=null;lastQueueKey=null;lastQueueRefresh=0;lastQueueComplete=false;lastClusterPushSeen=0;importedQueue=null;catalog.clearCache();await webplayer.reset();host.loginState({loggedIn:false});}});
+      },logout:async()=>{session.clear();clearPendingPlayback();lastQueueOccurrence=null;lastQueueKey=null;lastQueueRefresh=0;lastQueueComplete=false;lastClusterPushSeen=0;importedQueue=null;generatedQueueIds.clear();catalog.clearCache();await webplayer.reset();host.loginState({loggedIn:false});}});
     host.home(()=>catalog.home());host.search('spotify.search',request=>catalog.search(request.query,request.limit));
     host.catalog('spotify.catalog',{album:id=>catalog.album(id),artist:id=>catalog.artist(id),playlist:id=>catalog.playlist(id),library:request=>catalog.library(request),supportsLikedSongs:true,setSongVote:request=>catalog.liked(request),
-      recommendations:request=>webplayer.enqueue(()=>webplayer.queue(request))});
+      recommendations:async request=>{const res=await catalog.recommendations(request,webplayer);noteGeneratedTracks(res.tracks);return res;}});
     host.metadataSource('spotify.metadata',async request=>{
       if(!session.cookie)return null;
       const value=await catalog.resolve(request);if(!value)return null;
@@ -147,5 +162,5 @@ globalThis.plugin={
     host.service('spotify.queue/v1',request=>webplayer.enqueue(()=>webplayer.queue(request)));
     unsubscribe=host.on('playback_changed',schedulePlayback);
   },
-  async dispose(){unsubscribe?.();unsubscribe=null;clearPendingPlayback();session?.clear();await webplayer?.stop();catalog?.clearCache();lastQueueOccurrence=null;lastQueueKey=null;lastQueueRefresh=0;lastQueueComplete=false;lastClusterPushSeen=0;importedQueue=null;}
+  async dispose(){unsubscribe?.();unsubscribe=null;clearPendingPlayback();session?.clear();await webplayer?.stop();catalog?.clearCache();generatedQueueIds.clear();lastQueueOccurrence=null;lastQueueKey=null;lastQueueRefresh=0;lastQueueComplete=false;lastClusterPushSeen=0;importedQueue=null;}
 };

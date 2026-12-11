@@ -12,9 +12,10 @@ export function unwrap(value) {
 }
 export function entityId(value,type='track') {
   if(typeof value!=='string')return null;
-  const uri=type==='playlist'?/^spotify:(?:user:[^:]+:)?playlist:([A-Za-z0-9]{22})$/.exec(value):new RegExp('^spotify:'+type+':([A-Za-z0-9]{22})$').exec(value);
-  const url=new RegExp('^https://open\\.spotify\\.com/(?:intl-[a-z]+/)?'+type+'/([A-Za-z0-9]{22})(?:[/?#]|$)').exec(value);
-  return uri?.[1]??url?.[1]??(/^[A-Za-z0-9]{22}$/.test(value)?value:null);
+  const clean=value.replace(/^metrofuse:[^:]+:/i,'');
+  const uri=type==='playlist'?/^spotify:(?:user:[^:]+:)?playlist:([A-Za-z0-9]{22})$/.exec(clean):new RegExp('^spotify:'+type+':([A-Za-z0-9]{22})$').exec(clean);
+  const url=new RegExp('^https://open\\.spotify\\.com/(?:intl-[a-z]+/)?'+type+'/([A-Za-z0-9]{22})(?:[/?#]|$)').exec(clean);
+  return uri?.[1]??url?.[1]??(/^[A-Za-z0-9]{22}$/.test(clean)?clean:null);
 }
 export function identityId(identity,type='track') {
   return entityId(identity?.identifiers?.spotify,type)??entityId(identity?.identifiers?.['spotify.'+type],type)??entityId(identity?.canonicalId,type);
@@ -232,12 +233,12 @@ export class SpotifyCatalog {
     this.session=session;
     this.canvasCache=new Map();this.homeCache=new Map();this.albumCache=new Map();
     this.playlistCache=new Map();this.artistCache=new Map();this.resolveCache=new Map();
-    this.mixCache=new Map();this.lyricsCache=new Map();this.mixBlockedUntil=0;
+    this.mixCache=new Map();this.lyricsCache=new Map();this.recsCache=new Map();this.mixBlockedUntil=0;
   }
   clearCache() {
     this.canvasCache.clear();this.homeCache.clear();this.albumCache.clear();
     this.playlistCache.clear();this.artistCache.clear();this.resolveCache.clear();
-    this.mixCache.clear();this.lyricsCache.clear();this.mixBlockedUntil=0;
+    this.mixCache.clear();this.lyricsCache.clear();this.recsCache.clear();this.mixBlockedUntil=0;
   }
   async search(query,limit=30) {
     limit=Math.max(1,Math.min(Number(limit)||30,50));if(!String(query).trim())return {tracks:[],albums:[],artists:[],playlists:[]};
@@ -549,5 +550,88 @@ export class SpotifyCatalog {
     }catch(error){this.session.check(snapshot);}
     const root=await this.session.rest('/me/player/recently-played',{limit},snapshot);
     return {tracks:arr(root.items).map(track).filter(Boolean)};
+  }
+  async recommendations(request={},webplayer=null) {
+    const snapshot=this.session.snapshot();
+    if(request.continuation!==undefined&&request.continuation!==null) {
+      if(typeof request.continuation!=='string'||request.continuation.length>=120||!request.continuation.startsWith('spotify-recs:'))throw Error('INVALID_CONTINUATION');
+    }
+    const contId=request.continuation?entityId(request.continuation.slice(13)):null;
+    if(request.continuation&&!contId)throw Error('INVALID_CONTINUATION');
+    const limit=Math.max(1,Math.min(Number(request.limit)||25,50));
+    let seedId=contId??identityId(request.identity)??entityId(request.track?.id)??entityId(request.id);
+    if(!seedId&&!contId&&(request.identity?.canonicalId||request.track)) {
+      const resolved=await this.resolve(request).catch(()=>null);
+      this.session.check(snapshot);
+      seedId=entityId(resolved?.id);
+    }
+    if(!seedId)return {tracks:[],continuation:null};
+    const seedUri='spotify:track:'+seedId;
+    if(!contId&&webplayer&&typeof webplayer.queue==='function') {
+      const live=await webplayer.queue({track:{id:seedUri},refresh:false,cacheOnly:true}).catch(()=>null);
+      this.session.check(snapshot);
+      const liveTracks=(live?.tracks??[]).filter(t=>entityId(t?.id)!==seedId);
+      if(liveTracks.length>=Math.min(limit,5)) {
+        const sliced=liveTracks.slice(0,limit);
+        const nextSeed=[...sliced].reverse().map(t=>entityId(t?.id)).find(id=>id&&id!==seedId);
+        return {tracks:sliced,continuation:nextSeed?'spotify-recs:'+nextSeed:null};
+      }
+    }
+    const cacheKey=snapshot.revision+':'+seedId+':'+limit,cached=cacheGet(this.recsCache,cacheKey);
+    if(cached)return cached;
+
+    const parseExtender=raw=>arr(raw?.recommendedTracks).map(item=>track({
+      ...item,
+      uri:item.originalId??item.uri??(item.id?'spotify:track:'+item.id:undefined),
+      duration_ms:item.duration_ms??item.duration,
+      album:item.album?{...item.album,images:item.album.images??[item.album.largeImageUrl,item.album.imageUrl].filter(Boolean).map(url=>({url}))}:undefined,
+    })).filter(Boolean);
+    const parseApollo=raw=>arr(raw?.tracks).map(item=>{
+      const meta=item?.metadata??{};
+      const artistId=entityId(meta.artist_uri??item?.artist_uri,'artist');
+      const albumId=entityId(item?.album_uri,'album');
+      const artistName=meta.artist_name??'';
+      return track({
+        uri:item?.uri,
+        name:meta.title??item?.name,
+        artists:artistName?[{id:artistId,name:artistName}]:[],
+        album:{id:albumId,name:meta.album_title??'',images:meta.image_url?[{url:coverUrl(meta.image_url)}]:[]},
+        explicit:String(meta.is_explicit).toLowerCase()==='true',
+        duration_ms:Number(meta.duration??item?.duration_ms)||0,
+      });
+    }).filter(Boolean);
+
+    const encSeed=encodeURIComponent(seedUri);
+    const [mixRes,extRes,apolloRes]=await Promise.allSettled([
+      (async()=>{
+        const data=await this.session.json('https://spclient.wg.spotify.com/inspiredby-mix/v2/seed_to_playlist/'+encSeed+'?response-format=json&market=from_token',{},snapshot);
+        const plUri=arr(data?.mediaItems).map(x=>x?.uri).find(u=>typeof u==='string'&&u.includes(':playlist:'));
+        if(!plUri)return [];
+        const pl=await this.playlist(plUri);
+        return (pl?.tracks??[]).map(({extras,...rest})=>{const clean={...extras};delete clean['spotify.contextUri'];return {...rest,extras:clean};});
+      })(),
+      this.session.json('https://spclient.wg.spotify.com/playlistextender/v2/extendp',{
+        method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({numResults:limit,trackSkipIds:[seedId],seedTrackUris:[seedUri]}),
+      },snapshot).then(parseExtender),
+      this.session.json('https://spclient.wg.spotify.com/radio-apollo/v3/stations/'+encSeed+'?count='+limit+'&autoplay=true',{},snapshot).then(parseApollo),
+    ]);
+    this.session.check(snapshot);
+
+    const byId=new Map();
+    for(const res of [mixRes,extRes,apolloRes]) {
+      if(res.status!=='fulfilled')continue;
+      for(const item of res.value) {
+        const id=entityId(item?.id);
+        if(!id||id===seedId)continue;
+        const prev=byId.get(id);
+        if(!prev||(prev.duration<=0&&item.duration>0))byId.set(id,item);
+      }
+    }
+    const tracks=[...byId.values()].slice(0,limit);
+    const nextSeed=[...tracks].reverse().map(t=>entityId(t?.id)).find(id=>id&&id!==seedId);
+    const out={tracks,continuation:nextSeed?'spotify-recs:'+nextSeed:null};
+    if(tracks.length)cacheSet(this.recsCache,cacheKey,out,120000,64);
+    return out;
   }
 }
