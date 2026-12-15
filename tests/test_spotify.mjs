@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {utf8,text,base64,unbase64,sha1,hmacSha1,totp,protoBytes,protoString,protobuf,varint} from '../javascript/modules/encoding.js';
 import {cookieInput,SpotifySession,webLogin} from '../javascript/modules/account.js';
 import {track,album,artist,playlist,entityId,matchTrack,homeShelves,parseCanvas,usableCanvas,lyrics,SpotifyCatalog} from '../javascript/modules/catalog.js';
-import {stateMachineQueue,clusterQueue,machineTrack,dealerMessage,statePayload,historyEvents,isPlaylistContext,isProtectedQueueContext,isExternalPlaylistPlaying,SpotifyWebPlayer} from '../javascript/modules/webplayer.js';
+import {isAdItem,isBlockedAdUrl,resolvePlayableState,stateMachineQueue,clusterQueue,machineTrack,dealerMessage,statePayload,historyEvents,isPlaylistContext,isProtectedQueueContext,isExternalPlaylistPlaying,SpotifyWebPlayer} from '../javascript/modules/webplayer.js';
 const ID='0000000000000000000001',OTHER='0000000000000000000002',URI='spotify:track:'+ID;
 const raw=(id=ID)=>({id,name:'One',artists:[{id:OTHER,name:'Artist'}],album:{id:OTHER,name:'Album',images:[{url:'https://i.scdn.co/image/cover'}]},duration_ms:180000,external_ids:{isrc:'USAAA0000001'},explicit:true});
 const hex=bytes=>bytes.map(x=>x.toString(16).padStart(2,'0')).join('');
@@ -875,4 +875,110 @@ test('recommendations fetches inspiredby-mix, extender v2, and radio-apollo in p
   assert.ok(calls.some(u => u.includes('inspiredby-mix')));
   assert.ok(calls.some(u => u.includes('playlistextender/v2/extendp')));
   assert.ok(calls.some(u => u.includes('radio-apollo/v3/stations')));
+});
+
+test('Connect bridge adblocker filters ads, bypasses ad states, and keeps listen history uninterrupted', async () => {
+  assert.equal(isBlockedAdUrl('https://spclient.wg.spotify.com/ads/v1/targeting'), true);
+  assert.equal(isBlockedAdUrl('https://gew1-spclient.spotify.com/ad-logic/flash'), true);
+  assert.equal(isBlockedAdUrl('https://spclient.wg.spotify.com/gabo-receiver-service/v2/events'), true);
+  assert.equal(isBlockedAdUrl('https://gew1-spclient.spotify.com/track-playback/v1/devices'), false);
+
+  assert.equal(isAdItem({ uri: URI, metadata: { is_advertisement: 'true', ad_id: 'ad-123' } }), true);
+  assert.equal(isAdItem({ type: 'audio_ad', uri: 'spotify:ad:break' }), true);
+  assert.equal(isAdItem({ uri: URI, metadata: { name: 'Song' } }), false);
+  assert.deepEqual(historyEvents({ trackUri: 'spotify:ad:123', playbackId: 'p', sessionId: 's' }, 'start'), []);
+
+  // State machine with mid-queue ad and pre-roll ad before expected track
+  const adPreRollMachine = {
+    state_machine_id: 'sm-ads',
+    tracks: [
+      { uri: 'spotify:ad:preroll', type: 'ad', metadata: { is_advertisement: 'true', duration: 15000 } },
+      { uri: URI, metadata: { name: 'One', artist_name: 'Artist', duration: 180000 }, logData: { playbackId: 'real-play' } },
+      { uri: 'spotify:ad:midroll', metadata: { ad_id: 'mid-1', duration: 10000 } },
+      { uri: 'spotify:track:' + OTHER, metadata: { name: 'Two', artist_name: 'Artist', duration: 200000 } },
+    ],
+    states: [
+      { state_id: 'ad0', track: 0, duration_override: 15000, transitions: { advance: { state_index: 1 }, show_next: { state_index: 1 } } },
+      { state_id: 's1', track: 1, transitions: { show_next: { state_index: 2 } } },
+      { state_id: 'ad1', track: 2, transitions: { advance: { state_index: 3 } } },
+      { state_id: 's2', track: 3, transitions: {} },
+    ],
+  };
+
+  // Starting on ad0 must bypass to s1 and skip ad1 when building upcoming queue
+  const resolved = resolvePlayableState(adPreRollMachine, { state_index: 0 }, ID, { allowSparse: true });
+  assert.equal(resolved.queue.stateId, 's1');
+  assert.equal(resolved.bypassedAds.length, 1);
+  assert.equal(resolved.bypassedAds[0].stateId, 'ad0');
+  assert.deepEqual(resolved.queue.tracks.map(t => t.id), [URI, 'spotify:track:' + OTHER]);
+
+  // Cluster queue filters ads out of next_tracks and rejects ad current track
+  const cq = clusterQueue({
+    player_state: {
+      track: { uri: URI, metadata: { name: 'One' } },
+      next_tracks: [
+        { uri: 'spotify:ad:spot1', metadata: { is_advertisement: 'true' } },
+        { uri: 'spotify:track:' + OTHER, metadata: { name: 'Two' } },
+      ],
+    },
+  });
+  assert.deepEqual(cq.tracks.map(t => t.id), [URI, 'spotify:track:' + OTHER]);
+  assert.equal(clusterQueue({ player_state: { track: { uri: 'spotify:ad:spot1' }, next_tracks: [] } }), null);
+
+  // Full Connect bridge requestState: 1) ad-only command -> silently finalized -> 2) pre-roll machine -> bypassed to real track
+  const statePuts = [];
+  const batches = [];
+  const adOnlyMachine = {
+    state_machine_id: 'sm-only-ad',
+    tracks: [{ uri: 'spotify:ad:only', metadata: { is_advertisement: 'true', duration: 20000 } }],
+    states: [{ state_id: 'only-ad-state', track: 0, duration_override: 20000, transitions: {} }],
+  };
+  let playCount = 0;
+  let pending = [];
+  const dealer = msg => ({ type: 'text', text: JSON.stringify(msg) });
+  const session = ready(async req => {
+    if (req.url.includes('apresolve')) return response({ 'dealer-g2': ['dealer.spotify.com'], spclient: ['spclient.spotify.com'] });
+    if (req.url.includes('/connect-state/v1/cluster')) return response({});
+    if (req.url.includes('/command/from/')) {
+      playCount++;
+      const cmd = playCount === 1
+        ? { type: 'replace_state', state_machine: adOnlyMachine, state_ref: { state_index: 0 } }
+        : { type: 'replace_state', state_machine: adPreRollMachine, state_ref: { state_index: 0 } };
+      pending.push(dealer({ type: 'message', uri: 'hm://track-playback/v1/command', payloads: [cmd] }));
+      return response({});
+    }
+    if (req.url.endsWith('/state')) {
+      statePuts.push(JSON.parse(req.body));
+      return response({});
+    }
+    if (req.url.endsWith('/melody/v1/msg/batch')) {
+      batches.push(JSON.parse(req.body));
+      return response({});
+    }
+    return response({ initial_seq_num: 1 });
+  });
+  session.host.settings.get = async key => key === 'historyEnabled';
+  session.host.socket = {
+    open: async () => {
+      pending.push(dealer({ type: 'message', headers: { 'Spotify-Connection-Id': 'conn-adblock' }, payloads: [] }));
+      return 'sock-ad';
+    },
+    receive: async () => pending.shift() ?? null,
+    close: async () => {},
+    send: async () => {},
+  };
+
+  const player = new SpotifyWebPlayer(session, {});
+  await player.observe({ track: track(raw()), playing: true, position: 0, playbackInstanceId: 'adblock-run' });
+  assert.equal(playCount, 2);
+  assert.equal(player.current.trackUri, URI);
+  assert.equal(player.current.stateId, 's1');
+  // Both ad states were silently finalized without playback_stats or melody batch events
+  assert.equal(statePuts[0].state_ref.state_id, 'only-ad-state');
+  assert.equal(statePuts[0].debug_source, 'track_data_finalized');
+  assert.equal(statePuts[0].playback_stats, undefined);
+  assert.equal(statePuts[1].state_ref.state_id, 'ad0');
+  assert.equal(batches.every(b => b.messages.every(m => m.message.play_track === URI)), true);
+  assert.equal(player.blockedUntil, 0);
+  await player.stop();
 });

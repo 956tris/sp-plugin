@@ -7,6 +7,48 @@ const randomId=(length=32)=>Array.from({length},()=>Math.floor(Math.random()*16)
 const SPOTIFY_TRACK_PREFIX='metrofuse:metrofuse.spotify:';
 const SPOTIFY_BASE62='0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
 
+export function isBlockedAdUrl(url) {
+  if (typeof url !== 'string' || !url.trim()) return false;
+  try {
+    const parsed = new URL(url.trim());
+    const host = parsed.hostname.toLowerCase();
+    const path = parsed.pathname.toLowerCase();
+    if (/(?:^|\.)(?:doubleclick\.net|googlesyndication\.com|googleadservices\.com)$/i.test(host)) return true;
+    if ((host === 'spotify.com' || host.endsWith('.spotify.com') || host.endsWith('.spotifycdn.com') || host.endsWith('.scdn.co')) &&
+        /^\/(?:ads?|ad-logic|gabo-receiver-service)(?:\/|$)/i.test(path)) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function isAdItem(value) {
+  if (!value || typeof value !== 'object') return false;
+  const meta = value.metadata && typeof value.metadata === 'object' ? value.metadata : null;
+  const boolTrue = field => {
+    const v = value[field] ?? meta?.[field];
+    return v === true || /^true$/i.test(String(v ?? '').trim());
+  };
+  if (boolTrue('is_ad') || boolTrue('isAd') || boolTrue('is_advertisement') || boolTrue('isAdvertisement') || boolTrue('is_ad_break') || boolTrue('isAdBreak')) return true;
+  const uris = [value.uri, value.track_uri, value.trackUri, value.entity_uri, value.entityUri, value.id,
+    meta?.uri, meta?.track_uri, meta?.trackUri, meta?.entity_uri, meta?.entityUri];
+  if (uris.some(u => /^spotify:ads?:/i.test(String(u ?? '').trim()))) return true;
+  const types = [value.type, value.media_type, value.mediaType, value.entity_type, value.entityType,
+    meta?.type, meta?.media_type, meta?.mediaType, meta?.entity_type, meta?.entityType];
+  if (types.some(t => /^(?:ad|audio_ad|video_ad|interruption)$/i.test(String(t ?? '').trim()) || /advert/i.test(String(t ?? '')))) return true;
+  const adMarkers = [value.ad_id, value.adId, value.ad_break_id, value.adBreakId, value.advertiser, value.clickthrough_url, value.clickthroughUrl, value.ad_url, value.adUrl,
+    meta?.ad_id, meta?.adId, meta?.ad_break_id, meta?.adBreakId, meta?.advertiser, meta?.clickthrough_url, meta?.clickthroughUrl, meta?.ad_url, meta?.adUrl];
+  if (adMarkers.some(v => typeof v === 'string' && v.trim().length > 0)) return true;
+  return false;
+}
+
+function isAdStateNode(state, tracks) {
+  if (!state || typeof state !== 'object') return false;
+  if (state.ad_break_context || state.playback_features?.ad_break_context) return true;
+  const tr = tracks?.[state.track];
+  return isAdItem(tr);
+}
+
 function metadataTrack(bytes, id) {
   const fields=protobuf(bytes);
   const firstText=(message,field)=>message?.get(field)?.[0] ? text(message.get(field)[0]) : undefined;
@@ -46,9 +88,9 @@ function playbackTrackId(item) {
     entityId(id?.startsWith(SPOTIFY_TRACK_PREFIX) ? id.slice(SPOTIFY_TRACK_PREFIX.length) : id);
 }
 export function machineTrackId(value) {
-  if(!value)return null;const meta=value.metadata??value;
+  if(!value||isAdItem(value))return null;const meta=value.metadata??value;
   const uri=value.uri??value.track_uri??value.trackUri??meta.track_uri??meta.trackUri??meta.entity_uri??meta.entityUri??meta.uri;
-  if(String(uri??'').startsWith('spotify:ad:')||/^(ad|advertisement)$/i.test(value.type??meta.type??''))return null;
+  if(/^spotify:ads?:/i.test(String(uri??''))||/^(?:ad|audio_ad|video_ad|interruption|advertisement)$/i.test(value.type??meta.type??''))return null;
   let id=entityId(uri)??entityId(value.id);
   if(!id){try{const gid=value.gid??meta.gid;const bytes=/^[a-f0-9]{32}$/i.test(gid??'')?gid.match(/../g).map(x=>parseInt(x,16)):unbase64(gid);if(bytes.length===16){let n=bytes.reduce((n,b)=>n*256n+BigInt(b),0n),out='';const alphabet='0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';do{out=alphabet[Number(n%62n)]+out;n/=62n;}while(n);id=out.padStart(22,'0');}}catch{}}
   return id;
@@ -75,15 +117,34 @@ function queueTrackEntry(value) {
   const id=machineTrackId(value);if(!id)return null;
   return {id:'spotify:track:'+id,uri:'spotify:track:'+id,_sparse:true};
 }
+function nextNonAdStateIndex(states, tracks, startCursor, seen) {
+  let cursor = startCursor;
+  for (let hop = 0; hop < 32 && Number.isInteger(cursor) && cursor >= 0 && cursor < states.length; hop++) {
+    const state = states[cursor];
+    if (!state || !isAdStateNode(state, tracks)) return cursor;
+    seen.add(cursor);
+    const nextRef = state.transitions?.advance ?? state.transitions?.skip_next ?? state.transitions?.show_next;
+    const nextIdx = nextRef?.state_index;
+    if (!Number.isInteger(nextIdx) || seen.has(nextIdx)) return nextIdx;
+    cursor = nextIdx;
+  }
+  return cursor;
+}
 export function stateMachineQueue(machine,reference,{allowSparse=false}={}) {
   const states=machine?.states,tracks=machine?.tracks,index=Number(reference?.state_index);
   if(!Array.isArray(states)||!Array.isArray(tracks)||!Number.isInteger(index)||index<0||index>=states.length)return null;
   const parse=allowSparse?queueTrackEntry:machineTrack;
-  const current=states[index],stateId=current?.state_id,machineId=machine.state_machine_id;if(!parse(tracks[current?.track]))return null;
+  const current=states[index],stateId=current?.state_id,machineId=machine.state_machine_id;
+  if(isAdStateNode(current,tracks)||!parse(tracks[current?.track]))return null;
   const result=[],seen=new Set();let cursor=index,malformed=false;
   while(Number.isInteger(cursor)&&cursor>=0&&cursor<states.length&&!seen.has(cursor)&&result.length<100) {
     seen.add(cursor);const state=states[cursor],item=parse(tracks[state?.track]);if(!item){malformed=true;break;}result.push(item);
-    const next=state.transitions?.show_next;cursor=next?.state_index;if(next&&(!Number.isInteger(cursor)||cursor<0||cursor>=states.length)){malformed=true;break;}
+    const next=state.transitions?.show_next;
+    cursor=next?.state_index;
+    if(Number.isInteger(cursor)&&cursor>=0&&cursor<states.length&&isAdStateNode(states[cursor],tracks)){
+      cursor=nextNonAdStateIndex(states,tracks,cursor,seen);
+    }
+    if(next&&(!Number.isInteger(cursor)||cursor<0||cursor>=states.length)){malformed=true;break;}
   }
   if(!result.length||!stateId||!machineId)return null;
   const raw=tracks[current.track];
@@ -91,12 +152,68 @@ export function stateMachineQueue(machine,reference,{allowSparse=false}={}) {
     stateMachineId:machineId,stateId,paused:reference.paused===true,playbackId:raw?.logData?.playbackId??raw?.log_data?.playback_id,
     durationMs:Number(current.duration_override??raw?.metadata?.duration??result[0].duration??0)};
 }
+function adDescriptor(machine, state, tracks) {
+  const tr = tracks?.[state?.track];
+  const durationMs = Math.max(1000, Number(state?.duration_override ?? tr?.metadata?.duration ?? tr?.duration_ms ?? 30000) || 30000);
+  return state?.state_id && machine?.state_machine_id
+    ? { stateMachineId: machine.state_machine_id, stateId: state.state_id, durationMs, trackUri: tr?.uri ?? tr?.metadata?.uri ?? 'spotify:ad:ad' }
+    : null;
+}
+export function resolvePlayableState(machine, reference, expectedTrackId = null, { allowSparse = false } = {}) {
+  const states = machine?.states, tracks = machine?.tracks, index = Number(reference?.state_index);
+  if (!Array.isArray(states) || !Array.isArray(tracks) || !Number.isInteger(index) || index < 0 || index >= states.length) {
+    return { queue: null, bypassedAds: [], adOnly: null };
+  }
+  const direct = stateMachineQueue(machine, reference, { allowSparse });
+  if (direct && (!expectedTrackId || entityId(direct.tracks[0]?.id) === expectedTrackId)) {
+    return { queue: direct, bypassedAds: [], adOnly: null };
+  }
+  const current = states[index];
+  const currentIsAd = isAdStateNode(current, tracks);
+  const visited = new Set([index]);
+  const bfs = [{ idx: index, ads: [] }];
+  while (bfs.length) {
+    const { idx, ads } = bfs.shift();
+    const st = states[idx];
+    if (!st) continue;
+    const tr = tracks[st.track];
+    const stIsAd = isAdStateNode(st, tracks);
+    const tid = stIsAd ? null : machineTrackId(tr);
+    if (!stIsAd && tid && (!expectedTrackId || tid === expectedTrackId)) {
+      const queue = stateMachineQueue(machine, { ...reference, state_index: idx }, { allowSparse });
+      if (queue) return { queue, bypassedAds: ads, adOnly: null };
+    }
+    const nextAds = stIsAd ? [...ads, adDescriptor(machine, st, tracks)].filter(Boolean) : ads;
+    const t = st.transitions || {};
+    for (const ref of [t.advance, t.skip_next, t.show_next]) {
+      const nIdx = ref?.state_index;
+      if (Number.isInteger(nIdx) && nIdx >= 0 && nIdx < states.length && !visited.has(nIdx)) {
+        visited.add(nIdx);
+        bfs.push({ idx: nIdx, ads: nextAds });
+      }
+    }
+  }
+  for (let offset = 1; offset < states.length; offset++) {
+    const scanIdx = (index + offset) % states.length;
+    const st = states[scanIdx];
+    if (!st || isAdStateNode(st, tracks)) continue;
+    const tid = machineTrackId(tracks[st.track]);
+    if (tid && (!expectedTrackId || tid === expectedTrackId)) {
+      const queue = stateMachineQueue(machine, { ...reference, state_index: scanIdx }, { allowSparse });
+      if (queue) {
+        const curAd = currentIsAd ? adDescriptor(machine, current, tracks) : null;
+        return { queue, bypassedAds: curAd ? [curAd] : [], adOnly: null };
+      }
+    }
+  }
+  return { queue: null, bypassedAds: [], adOnly: currentIsAd ? adDescriptor(machine, current, tracks) : null };
+}
 export function clusterQueue(value,{allowSparse=false}={}) {
-  const state=value?.cluster?.player_state??value?.player_state;if(!state?.track)return null;
+  const state=value?.cluster?.player_state??value?.player_state;if(!state?.track||isAdItem(state.track))return null;
   const parse=allowSparse?queueTrackEntry:machineTrack;
   const current=parse(state.track);if(!current)return null;
   if(!Array.isArray(state.next_tracks)||state.next_tracks.length>1000)return null;
-  const isMarker=item=>typeof item?.uri==='string'&&/^spotify:(?:delimiter|meta:)/i.test(item.uri);
+  const isMarker=item=>isAdItem(item)||(typeof item?.uri==='string'&&/^spotify:(?:delimiter|meta:)/i.test(item.uri));
   const upcoming=state.next_tracks.filter(item=>!isMarker(item)).map(parse);
   if(upcoming.some(item=>!item))return null;const tracks=[current,...upcoming];
   return {tracks,currentIndex:0,contextUri:state.context_uri??state.context?.uri,complete:true};
@@ -124,6 +241,7 @@ export function statePayload(session,{position,previousPosition,paused,source='s
   if(stats)payload.playback_stats={ms_total_est:Math.max(0,session.durationMs),ms_metadata_duration:0,ms_manifest_latency:0,ms_latency:98};return payload;
 }
 export function historyEvents(session,kind,position=0,nextPlaybackId='',endPosition=position) {
+  if (/^spotify:ads?:/i.test(String(session?.trackUri ?? ''))) return [];
   const common={play_track:session.trackUri,playback_id:session.playbackId,session_id:session.sessionId};
   if(kind==='start')return [{type:'jssdk_playback_start',message:{...common,file_id:'',ms_start_position:0,initially_paused:false,client_id:CLIENT,correlation_id:session.correlationId,feature_identifier:'web-player'}}];
   if(kind!=='finalize')return [];
@@ -140,7 +258,9 @@ export class SpotifyWebPlayer {
   enqueue(fn) {const result=this.tail.then(fn);this.tail=result.catch(error=>{if(error.message!=='ACCOUNT_CHANGED'&&error.message!=='PLUGIN_STOPPED'){const code=/^SPOTIFY_[A-Z_0-9]+$/.test(error.message)?error.message:'UNKNOWN_ERROR';this.host.log('Spotify Web Player operation failed ('+code+')');}});return result;}
   async post(path,body,snapshot,method='POST',{keepDeviceOnConflict=false}={}) {
     if(!this.device)throw Error('SPOTIFY_DEALER_CLOSED');
-    try{return await this.auth.json(this.device.webgate+path,{method,headers:{'Content-Type':'application/json'},body:JSON.stringify(body)},snapshot);}
+    const url=this.device.webgate+path;
+    if(isBlockedAdUrl(url))throw Error('SPOTIFY_AD_BLOCKED');
+    try{return await this.auth.json(url,{method,headers:{'Content-Type':'application/json'},body:JSON.stringify(body)},snapshot);}
     catch(error){
       if(error.message==='SPOTIFY_HTTP_429')this.blockedUntil=Date.now()+45000;
       if(error.message==='SPOTIFY_HTTP_404'||(error.message==='SPOTIFY_HTTP_409'&&!keepDeviceOnConflict))await this.closeDevice();
@@ -208,8 +328,10 @@ export class SpotifyWebPlayer {
     if(message.connectionId)device.connectionId=message.connectionId;
     if(message.cluster){
       if(message.cluster.active_device_id){this.activeDeviceId=message.cluster.active_device_id;this.activeDeviceAt=Date.now();}
-      this.activeContextUri=message.cluster.player_state?.context_uri??message.cluster.player_state?.context?.uri??null;
-      const queue=clusterQueue(message.cluster,{allowSparse:true});if(queue){this.lastClusterPushAt=Date.now();this.cacheQueue({...queue,webgate:device.webgate},snapshot,{preview:true});}
+      if(!isAdItem(message.cluster.player_state?.track)){
+        this.activeContextUri=message.cluster.player_state?.context_uri??message.cluster.player_state?.context?.uri??null;
+        const queue=clusterQueue(message.cluster,{allowSparse:true});if(queue){this.lastClusterPushAt=Date.now();this.cacheQueue({...queue,webgate:device.webgate},snapshot,{preview:true});}
+      }
     }
     if(message.command){this.commands.push(message.command);while(this.commands.length>32)this.commands.shift();}
     return true;
@@ -218,6 +340,25 @@ export class SpotifyWebPlayer {
     const deadline=Date.now()+10000;
     while(!this.commands.length&&Date.now()<deadline)await this.read(this.device,deadline-Date.now(),snapshot);
     if(!this.commands.length)throw Error('SPOTIFY_DEALER_TIMEOUT');return this.commands.shift();
+  }
+  async dismissAdState(device,adState,snapshot,expectedTrackId=null) {
+    if(!device||!adState)return null;
+    try {
+      const payload=statePayload({stateMachineId:adState.stateMachineId,stateId:adState.stateId,durationMs:adState.durationMs},
+        {position:adState.durationMs,previousPosition:0,paused:true,source:'track_data_finalized',stats:false},++device.sequence);
+      const response=await this.post('/track-playback/v1/devices/'+device.deviceId+'/state',payload,snapshot,'PUT',{keepDeviceOnConflict:true});
+      this.check(snapshot);
+      if(response?.state_machine&&response?.updated_state_ref){
+        const resolved=resolvePlayableState(response.state_machine,response.updated_state_ref,expectedTrackId,{allowSparse:true});
+        if(resolved.queue){
+          return {...resolved.queue,webgate:device.webgate};
+        }
+      }
+    } catch(error) {
+      this.check(snapshot);
+      if(['SPOTIFY_HTTP_429','ACCOUNT_CHANGED','PLUGIN_STOPPED'].includes(error.message))throw error;
+    }
+    return null;
   }
   async requestState(item,snapshot,contextUri,{isSuperseded}={}) {
     if(isSuperseded?.())throw Error('SPOTIFY_SUPERSEDED');
@@ -240,20 +381,42 @@ export class SpotifyWebPlayer {
     this.commands.length=0;
     for(const context of contexts) {
       if(isSuperseded?.())throw Error('SPOTIFY_SUPERSEDED');
-      const active=this.device??device;
+      let active=this.device??device;
       try {
-        await this.post('/connect-state/v1/player/command/from/'+active.deviceId+'/to/'+active.deviceId,
-          {command:{endpoint:'play',context:{uri:context,url:'context://'+context},play_origin:{feature_identifier:'web-player',feature_version:SDK},options:{license:'',skip_to:{track_uri:uri},initially_paused:false},logging_params:{page_instance_ids:[],interaction_ids:[],command_id:randomId()}}},snapshot);
-        let command=await this.waitCommand(snapshot);this.check(snapshot);
-        for(let n=0;n<32;n++) {
+        for(let adBypass=0;adBypass<3;adBypass++){
           if(isSuperseded?.())throw Error('SPOTIFY_SUPERSEDED');
-          const parsed=stateMachineQueue(command.state_machine,command.state_ref,{allowSparse:true});
-          if(parsed&&entityId(parsed.tracks[0].id)===id){
-            this.activeDeviceId=active.deviceId;this.activeDeviceAt=Date.now();this.activeContextUri=context;
-            this.cacheQueue({...parsed,webgate:active.webgate},snapshot,{preview:true});
-            return parsed;
+          active=this.device??await this.open(snapshot);
+          await this.post('/connect-state/v1/player/command/from/'+active.deviceId+'/to/'+active.deviceId,
+            {command:{endpoint:'play',context:{uri:context,url:'context://'+context},play_origin:{feature_identifier:'web-player',feature_version:SDK},options:{license:'',skip_to:{track_uri:uri},initially_paused:false},logging_params:{page_instance_ids:[],interaction_ids:[],command_id:randomId()}}},snapshot);
+          let adSkipPending=false;
+          for(let n=0;n<32;n++) {
+            const command=await this.waitCommand(snapshot);this.check(snapshot);
+            if(isSuperseded?.())throw Error('SPOTIFY_SUPERSEDED');
+            const resolved=resolvePlayableState(command.state_machine,command.state_ref,id,{allowSparse:true});
+            if(resolved.queue){
+              for(const ad of resolved.bypassedAds){
+                const recovered=await this.dismissAdState(active,ad,snapshot,id);
+                if(recovered&&recovered.stateId){
+                  resolved.queue.stateMachineId=recovered.stateMachineId;
+                  resolved.queue.stateId=recovered.stateId;
+                }
+              }
+              this.activeDeviceId=active.deviceId;this.activeDeviceAt=Date.now();this.activeContextUri=context;
+              this.cacheQueue({...resolved.queue,webgate:active.webgate},snapshot,{preview:true});
+              return resolved.queue;
+            }
+            if(resolved.adOnly){
+              const recovered=await this.dismissAdState(active,resolved.adOnly,snapshot,id);
+              if(recovered){
+                this.activeDeviceId=active.deviceId;this.activeDeviceAt=Date.now();this.activeContextUri=context;
+                this.cacheQueue(recovered,snapshot,{preview:true});
+                return recovered;
+              }
+              adSkipPending=true;
+              break;
+            }
           }
-          command=await this.waitCommand(snapshot);this.check(snapshot);
+          if(!adSkipPending)break;
         }
       }catch(error){this.check(snapshot);if(['SPOTIFY_SUPERSEDED','SPOTIFY_DEALER_CLOSED','SPOTIFY_HTTP_429','ACCOUNT_CHANGED','PLUGIN_STOPPED'].includes(error.message))throw error;}
     }throw Error('SPOTIFY_PLAYBACK_STATE_UNAVAILABLE');
@@ -408,15 +571,17 @@ export class SpotifyWebPlayer {
     }
     const payload=statePayload(current,data,++device.sequence);
     const response=await this.post('/track-playback/v1/devices/'+device.deviceId+'/state',payload,snapshot,'PUT',{keepDeviceOnConflict:data.source==='track_data_finalized'});this.check(snapshot);
-    const parsed=stateMachineQueue(response.state_machine,response.updated_state_ref,{allowSparse:true});
-    if(parsed&&entityId(parsed.tracks[0].id)===entityId(current.trackUri)){
-      current.stateMachineId=parsed.stateMachineId;current.stateId=parsed.stateId;current.playbackId=parsed.playbackId??current.playbackId;
-      this.cacheQueue({...parsed,webgate:device.webgate},snapshot,{preview:true});
+    const resolved=resolvePlayableState(response.state_machine,response.updated_state_ref,entityId(current.trackUri),{allowSparse:true});
+    if(resolved.queue){
+      current.stateMachineId=resolved.queue.stateMachineId;current.stateId=resolved.queue.stateId;current.playbackId=resolved.queue.playbackId??current.playbackId;
+      this.cacheQueue({...resolved.queue,webgate:device.webgate},snapshot,{preview:true});
     }
   }
   async batch(events,snapshot) {
+    const cleanEvents=(events||[]).filter(e=>!/^spotify:ads?:/i.test(String(e?.message?.play_track??'')));
+    if(!cleanEvents.length)return;
     const webgate=this.device?.webgate??'https://gew1-spclient.spotify.com';
-    try{await this.auth.auth(webgate+'/melody/v1/msg/batch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client_version:'0.0.0',platform:PLATFORM,sdk_id:SDK,messages:events})},snapshot);}
+    try{await this.auth.auth(webgate+'/melody/v1/msg/batch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client_version:'0.0.0',platform:PLATFORM,sdk_id:SDK,messages:cleanEvents})},snapshot);}
     catch(error){if(error.message==='SPOTIFY_HTTP_429')this.blockedUntil=Date.now()+45000;throw error;}
   }
   async begin(item,playback,snapshot,occurrence,{isSuperseded}={}) {

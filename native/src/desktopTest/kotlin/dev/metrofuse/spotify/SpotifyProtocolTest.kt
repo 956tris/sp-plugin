@@ -837,4 +837,118 @@ class SpotifyProtocolTest {
         }
         assertFalse(canImportSpotifyQueue(manualQueueState, importedQueue = null, generatedTrackIds = setOf(rec1.id)))
     }
+
+    @Test fun connectBridgeAdblockerFiltersAdsAndBypassesAdStatesInStateMachineAndCluster() = runBlocking { with(SpotifyCanvasClient) {
+        assertTrue(isBlockedSpotifyAdUrl("https://spclient.wg.spotify.com/ads/v1/targeting"))
+        assertTrue(isBlockedSpotifyAdUrl("https://gew1-spclient.spotify.com/ad-logic/flash"))
+        assertTrue(isBlockedSpotifyAdUrl("https://spclient.wg.spotify.com/gabo-receiver-service/v2/events"))
+        assertFalse(isBlockedSpotifyAdUrl("https://gew1-spclient.spotify.com/track-playback/v1/devices"))
+
+        val stringFlagAd = buildJsonObject {
+            put("uri", "spotify:track:$first")
+            put("metadata", buildJsonObject {
+                put("is_advertisement", "true")
+                put("ad_id", "ad-001")
+            })
+        }
+        assertTrue(stringFlagAd.isSpotifyAdLike())
+
+        val adPreRollMachine = buildJsonObject {
+            put("state_machine_id", "sm-adblock")
+            put("tracks", buildJsonArray {
+                add(buildJsonObject {
+                    put("uri", "spotify:ad:preroll")
+                    put("type", "ad")
+                    put("metadata", buildJsonObject { put("is_advertisement", "true"); put("duration", 15000) })
+                })
+                add(track(first))
+                add(buildJsonObject {
+                    put("uri", "spotify:ad:midroll")
+                    put("metadata", buildJsonObject { put("ad_id", "mid-1"); put("duration", 12000) })
+                })
+                add(track(second))
+            })
+            put("states", buildJsonArray {
+                add(buildJsonObject {
+                    put("state_id", "ad0")
+                    put("track", 0)
+                    put("duration_override", 15000)
+                    put("transitions", buildJsonObject {
+                        put("advance", buildJsonObject { put("state_index", 1) })
+                        put("show_next", buildJsonObject { put("state_index", 1) })
+                    })
+                })
+                add(buildJsonObject {
+                    put("state_id", "s1")
+                    put("track", 1)
+                    put("transitions", buildJsonObject { put("show_next", buildJsonObject { put("state_index", 2) }) })
+                })
+                add(buildJsonObject {
+                    put("state_id", "ad1")
+                    put("track", 2)
+                    put("transitions", buildJsonObject { put("advance", buildJsonObject { put("state_index", 3) }) })
+                })
+                add(buildJsonObject {
+                    put("state_id", "s2")
+                    put("track", 3)
+                    put("transitions", buildJsonObject { })
+                })
+            })
+        }
+
+        // Pre-roll ad state bypasses directly to target track and preserves post-ad upcoming track
+        val parsed = spotifyPlaybackStateFromInternalRef(
+            stateMachine = adPreRollMachine,
+            internalStateRef = buildJsonObject { put("state_index", 0); put("paused", false) },
+            expectedTrackId = first,
+        )
+        assertNotNull(parsed.playbackState)
+        assertEquals("s1", parsed.playbackState?.stateId)
+        assertEquals("sm-adblock", parsed.playbackState?.stateMachineId)
+        assertEquals(listOf("ad0"), parsed.bypassedAds.map { it.stateId })
+        assertEquals(listOf(second), cachedWebPlayerQueue(first)!!.map { it.id.substringAfterLast(':') })
+
+        // Ad-only state_machine returns adOnlyState for immediate dismissal instead of stalling
+        val adOnlyMachine = buildJsonObject {
+            put("state_machine_id", "sm-only-ad")
+            put("tracks", buildJsonArray {
+                add(buildJsonObject {
+                    put("uri", "spotify:ad:break")
+                    put("metadata", buildJsonObject { put("is_advertisement", "true"); put("duration", 20000) })
+                })
+            })
+            put("states", buildJsonArray {
+                add(buildJsonObject {
+                    put("state_id", "ad-only")
+                    put("track", 0)
+                    put("duration_override", 20000)
+                })
+            })
+        }
+        val adOnlyParsed = spotifyPlaybackStateFromInternalRef(
+            stateMachine = adOnlyMachine,
+            internalStateRef = buildJsonObject { put("state_index", 0) },
+            expectedTrackId = first,
+        )
+        assertNull(adOnlyParsed.playbackState)
+        assertTrue(adOnlyParsed.ignoredAd)
+        assertEquals("ad-only", adOnlyParsed.adOnlyState?.stateId)
+        assertEquals(20_000L, adOnlyParsed.adOnlyState?.durationMs)
+
+        // Cluster queue strips ads in next_tracks and rejects ad current track without dropping valid queue
+        val clusterWithAd = buildJsonObject {
+            put("player_state", buildJsonObject {
+                put("track", track(first))
+                put("next_tracks", buildJsonArray {
+                    add(stringFlagAd)
+                    add(track(second))
+                })
+            })
+        }
+        assertTrue(cacheSpotifyConnectClusterQueue(clusterWithAd, first))
+        assertEquals(listOf(second), cachedWebPlayerQueue(first)!!.map { it.id.substringAfterLast(':') })
+        val adCluster = buildJsonObject { put("player_state", buildJsonObject { put("track", stringFlagAd); put("next_tracks", buildJsonArray { }) }) }
+        assertFalse(cacheSpotifyConnectClusterQueue(adCluster))
+        resetAccountState()
+    } }
 }

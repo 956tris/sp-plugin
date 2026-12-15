@@ -1068,7 +1068,7 @@ object SpotifyCanvasClient {
         }
     }
 
-    private data class SpotifyListeningHistoryPlaybackState(
+    internal data class SpotifyListeningHistoryPlaybackState(
         val stateMachineId: String,
         val stateId: String,
         val paused: Boolean,
@@ -1076,11 +1076,36 @@ object SpotifyCanvasClient {
         val playbackId: String?,
     )
 
-    private data class SpotifyPlaybackStateParseResult(
+    internal data class SpotifyListeningHistoryAdState(
+        val stateMachineId: String,
+        val stateId: String,
+        val durationMs: Long,
+    )
+
+    internal data class SpotifyPlaybackStateParseResult(
         val playbackState: SpotifyListeningHistoryPlaybackState? = null,
         val ignoredReason: String? = null,
         val ignoredAd: Boolean = false,
+        val bypassedAds: List<SpotifyListeningHistoryAdState> = emptyList(),
+        val adOnlyState: SpotifyListeningHistoryAdState? = null,
     )
+
+    internal fun isBlockedSpotifyAdUrl(url: String): Boolean {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) return false
+        return runCatching {
+            val parsed = trimmed.toHttpUrl()
+            val host = parsed.host.lowercase()
+            val path = parsed.encodedPath.lowercase()
+            val isAdHost = host == "doubleclick.net" || host.endsWith(".doubleclick.net") ||
+                host == "googlesyndication.com" || host.endsWith(".googlesyndication.com") ||
+                host == "googleadservices.com" || host.endsWith(".googleadservices.com")
+            val isSpotifyHost = host == "spotify.com" || host.endsWith(".spotify.com") ||
+                host.endsWith(".spotifycdn.com") || host.endsWith(".scdn.co")
+            val isAdPath = Regex("^/(?:ads?|ad-logic|gabo-receiver-service)(?:/|$)").containsMatchIn(path)
+            isAdHost || (isSpotifyHost && isAdPath)
+        }.getOrDefault(false)
+    }
 
     private class SpotifyListeningHistoryDevice(
         val cookieHash: Int,
@@ -1645,6 +1670,11 @@ object SpotifyCanvasClient {
         events: List<JsonObject>,
         webgateUrl: String? = null,
     ): Boolean {
+        val cleanEvents =
+            events.filterNot { event ->
+                event.obj("message")?.string("play_track")?.startsWith("spotify:ad", ignoreCase = true) == true
+            }
+        if (cleanEvents.isEmpty()) return true
         val webToken =
             runCatching { ensureWebToken(normalizedCookie) }
                 .onFailure { error ->
@@ -1659,13 +1689,14 @@ object SpotifyCanvasClient {
                 ?: return false
         val resolvedClientToken = ensureClientTokenBestEffort(normalizedCookie)
         val batchUrl = webgateUrl?.takeIf { it.isNotBlank() }?.let { "$it/melody/v1/msg/batch" } ?: SPOTIFY_HISTORY_BATCH_URL
+        if (isBlockedSpotifyAdUrl(batchUrl)) return false
 
         val payload =
             buildJsonObject {
                 put("client_version", SPOTIFY_HISTORY_CLIENT_VERSION_FALLBACK)
                 put("platform", SPOTIFY_HISTORY_FINAL_PLATFORM)
                 put("sdk_id", SPOTIFY_HISTORY_FINAL_SDK_ID)
-                put("messages", JsonArray(events.map { it as JsonElement }))
+                put("messages", JsonArray(cleanEvents.map { it as JsonElement }))
             }
 
         val request =
@@ -1725,6 +1756,11 @@ object SpotifyCanvasClient {
         events: List<JsonObject>,
         webgateUrl: String? = null,
     ): Boolean {
+        val cleanEvents =
+            events.filterNot { event ->
+                event.obj("message")?.string("play_track")?.startsWith("spotify:ad", ignoreCase = true) == true
+            }
+        if (cleanEvents.isEmpty()) return true
         val webToken =
             runCatching { ensureWebToken(normalizedCookie) }
                 .onFailure { error ->
@@ -1739,13 +1775,14 @@ object SpotifyCanvasClient {
                 ?: return false
         val resolvedClientToken = ensureClientTokenBestEffort(normalizedCookie)
         val batchUrl = webgateUrl?.takeIf { it.isNotBlank() }?.let { "$it/melody/v1/msg/batch" } ?: SPOTIFY_HISTORY_BATCH_URL
+        if (isBlockedSpotifyAdUrl(batchUrl)) return false
 
         val payload =
             buildJsonObject {
                 put("client_version", SPOTIFY_HISTORY_FINAL_CLIENT_VERSION)
                 put("platform", SPOTIFY_HISTORY_FINAL_PLATFORM)
                 put("sdk_id", SPOTIFY_HISTORY_FINAL_SDK_ID)
-                put("messages", JsonArray(events.map { it as JsonElement }))
+                put("messages", JsonArray(cleanEvents.map { it as JsonElement }))
             }
 
         val request =
@@ -2123,6 +2160,77 @@ object SpotifyCanvasClient {
             }.getOrNull()
         }
 
+    private suspend fun dismissSpotifyAdState(
+        normalizedCookie: String,
+        webToken: String,
+        device: SpotifyListeningHistoryDevice,
+        adState: SpotifyListeningHistoryAdState,
+        expectedTrackId: String?,
+    ): SpotifyListeningHistoryPlaybackState? {
+        val resolvedClientToken = ensureClientTokenBestEffort(normalizedCookie)
+        val stateUrl = "${device.webgateUrl}/track-playback/v1/devices/${device.deviceId}/state"
+        if (isBlockedSpotifyAdUrl(stateUrl)) return null
+        val payload =
+            buildJsonObject {
+                put("seq_num", device.nextSequenceNumber())
+                put("debug_source", "track_data_finalized")
+                put("previous_position", 0L)
+                putJsonObject("state_ref") {
+                    put("state_machine_id", adState.stateMachineId)
+                    put("state_id", adState.stateId)
+                    put("paused", true)
+                }
+                putJsonObject("sub_state") {
+                    put("playback_speed", 0)
+                    put("position", adState.durationMs.coerceAtLeast(1_000L))
+                    put("duration", adState.durationMs.coerceAtLeast(1_000L))
+                    put("media_type", "AUDIO")
+                    put("bitrate", SPOTIFY_HISTORY_BITRATE)
+                    put("audio_quality", "HIGH")
+                    put("format", "file_ids_mp4")
+                    put("is_video_on", false)
+                }
+            }
+        val request =
+            Request
+                .Builder()
+                .url(stateUrl)
+                .header("User-Agent", DESKTOP_WEB_USER_AGENT)
+                .header("Accept", "application/json")
+                .header("Content-Type", "application/json")
+                .header("App-Platform", "WebPlayer")
+                .header("Referer", WEB_REFERER)
+                .header("Origin", WEB_ORIGIN)
+                .header("Cookie", normalizedCookie)
+                .header("Authorization", "Bearer $webToken")
+                .apply { resolvedClientToken?.let { header("client-token", it) } }
+                .put(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+
+        return runCatching {
+            client.executeCancellable(request).use { response ->
+                val body = response.body.string()
+                if (!response.isSuccessful) {
+                    if (response.code == 429) {
+                        handleListeningHistoryRateLimit(response, "Spotify Connect ad-bypass rate limited")
+                    }
+                    return@use null
+                }
+                val root = json.parseToJsonElement(body).jsonObject
+                val stateMachine = root.obj("state_machine") ?: return@use null
+                val updatedRef = root.obj("updated_state_ref") ?: return@use null
+                spotifyPlaybackStateFromInternalRef(
+                    stateMachine = stateMachine,
+                    internalStateRef = updatedRef,
+                    expectedTrackId = expectedTrackId,
+                ).playbackState
+            }
+        }.onFailure { error ->
+            if (error is CancellationException) throw error
+            Timber.d(error, "Spotify Connect bridge ad dismissal skipped")
+        }.getOrNull()
+    }
+
     private suspend fun requestListeningHistoryPlaybackStateWithContext(
         normalizedCookie: String,
         webToken: String,
@@ -2132,8 +2240,7 @@ object SpotifyCanvasClient {
         notifyFailures: Boolean,
         clearDeviceOnClientError: Boolean,
     ): SpotifyListeningHistoryPlaybackState? {
-        device.commandQueue.drain()
-        val commandWait = device.commandQueue.nextCommand()
+        val expectedTrackId = trackUri.spotifyTrackId()
         val payload =
             buildJsonObject {
                 putJsonObject("command") {
@@ -2177,58 +2284,80 @@ object SpotifyCanvasClient {
                 .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
                 .build()
 
-        val commandSent =
-            runCatching {
-                client.executeCancellable(request).use { response ->
-                    val body = response.body.string()
-                    if (!response.isSuccessful) {
-                        if (response.code == 429) {
-                            handleListeningHistoryRateLimit(response, "Spotify listening history command rate limited")
-                        } else if (clearDeviceOnClientError && response.code in listOf(400, 401, 403, 404, 409)) {
-                            clearListeningHistoryDevice(device)
-                        }
-                        if (notifyFailures) {
-                            notifyListeningHistoryFailure(
-                                compactListeningHistoryFailure("command HTTP ${response.code}: $body"),
-                            )
+        repeat(3) { adBypassAttempt ->
+            if (device.closed) return null
+            device.commandQueue.drain()
+            val commandWait = device.commandQueue.nextCommand()
+            val commandSent =
+                runCatching {
+                    client.executeCancellable(request).use { response ->
+                        val body = response.body.string()
+                        if (!response.isSuccessful) {
+                            if (response.code == 429) {
+                                handleListeningHistoryRateLimit(response, "Spotify listening history command rate limited")
+                            } else if (clearDeviceOnClientError && response.code in listOf(400, 401, 403, 404, 409)) {
+                                clearListeningHistoryDevice(device)
+                            }
+                            if (notifyFailures) {
+                                notifyListeningHistoryFailure(
+                                    compactListeningHistoryFailure("command HTTP ${response.code}: $body"),
+                                )
+                            } else {
+                                Timber.w(
+                                    "Spotify listening history command HTTP %d for %s context: %s",
+                                    response.code,
+                                    contextUri,
+                                    body,
+                                )
+                            }
+                            false
                         } else {
-                            Timber.w(
-                                "Spotify listening history command HTTP %d for %s context: %s",
-                                response.code,
-                                contextUri,
-                                body,
-                            )
+                            true
                         }
-                        false
-                    } else {
-                        true
+                    }
+                }.onFailure { error ->
+                    if (error is CancellationException) {
+                        device.commandQueue.cancelWaiter(commandWait)
+                        throw error
+                    }
+                    Timber.w(error, "Spotify listening history playback command failed")
+                    if (clearDeviceOnClientError) clearListeningHistoryDevice(device)
+                    if (notifyFailures) {
+                        notifyListeningHistoryFailure(
+                            compactListeningHistoryFailure(error.message ?: error::class.java.simpleName.orEmpty()),
+                        )
+                    }
+                }.getOrDefault(false)
+            if (!commandSent) {
+                device.commandQueue.cancelWaiter(commandWait)
+                return null
+            }
+
+            val outcome =
+                awaitSpotifyPlaybackStateFromDealer(
+                    device = device,
+                    firstCommandWait = commandWait,
+                    expectedTrackId = expectedTrackId,
+                    contextUri = contextUri,
+                    notifyFailures = notifyFailures,
+                )
+            outcome.playbackState?.let { state ->
+                var currentState = state
+                for (ad in outcome.bypassedAds) {
+                    val recovered = dismissSpotifyAdState(normalizedCookie, webToken, device, ad, expectedTrackId)
+                    if (recovered != null) {
+                        currentState = recovered
                     }
                 }
-            }.onFailure { error ->
-                if (error is CancellationException) {
-                    device.commandQueue.cancelWaiter(commandWait)
-                    throw error
-                }
-                Timber.w(error, "Spotify listening history playback command failed")
-                if (clearDeviceOnClientError) clearListeningHistoryDevice(device)
-                if (notifyFailures) {
-                    notifyListeningHistoryFailure(
-                        compactListeningHistoryFailure(error.message ?: error::class.java.simpleName.orEmpty()),
-                    )
-                }
-            }.getOrDefault(false)
-        if (!commandSent) {
-            device.commandQueue.cancelWaiter(commandWait)
-            return null
+                return currentState
+            }
+            val adOnly = outcome.adOnlyState ?: return null
+            Timber.i("Spotify Connect bridge adblocker dismissing ad state (attempt %d) for %s", adBypassAttempt + 1, contextUri)
+            dismissSpotifyAdState(normalizedCookie, webToken, device, adOnly, expectedTrackId)?.let { recovered ->
+                return recovered
+            }
         }
-
-        return awaitSpotifyPlaybackStateFromDealer(
-            device = device,
-            firstCommandWait = commandWait,
-            expectedTrackId = trackUri.spotifyTrackId(),
-            contextUri = contextUri,
-            notifyFailures = notifyFailures,
-        )
+        return null
     }
 
     private suspend fun awaitSpotifyPlaybackStateFromDealer(
@@ -2237,11 +2366,12 @@ object SpotifyCanvasClient {
         expectedTrackId: String?,
         contextUri: String,
         notifyFailures: Boolean,
-    ): SpotifyListeningHistoryPlaybackState? {
+    ): SpotifyPlaybackStateParseResult {
         var nextCommandWait = firstCommandWait
         var ignoredReason: String? = null
         var ignoredAd = false
-        val playbackState =
+        var adOnlyState: SpotifyListeningHistoryAdState? = null
+        val parsedResult =
             try {
                 withTimeoutOrNull(SPOTIFY_HISTORY_DEALER_TIMEOUT_MS) {
                     while (true) {
@@ -2251,7 +2381,11 @@ object SpotifyCanvasClient {
                                 command = command,
                                 expectedTrackId = expectedTrackId,
                             )
-                        parsed.playbackState?.let { return@withTimeoutOrNull it }
+                        if (parsed.playbackState != null) return@withTimeoutOrNull parsed
+                        if (parsed.adOnlyState != null) {
+                            adOnlyState = parsed.adOnlyState
+                            return@withTimeoutOrNull parsed
+                        }
                         parsed.ignoredReason?.let { reason ->
                             ignoredReason = reason
                             ignoredAd = ignoredAd || parsed.ignoredAd
@@ -2264,27 +2398,23 @@ object SpotifyCanvasClient {
             } finally {
                 device.commandQueue.cancelWaiter(nextCommandWait)
             }
-        if (playbackState != null) return playbackState
-
-        if (ignoredAd) {
-            clearListeningHistoryDevice(device)
-            deferListeningHistoryRequests(
-                reason = "Spotify served an ad instead of the requested track; skipping history sync briefly",
-                retryAfterMs = 90_000L,
-            )
-            return null
+        if (parsedResult?.playbackState != null) return parsedResult
+        if (parsedResult?.adOnlyState != null || adOnlyState != null) {
+            return parsedResult ?: SpotifyPlaybackStateParseResult(ignoredReason = ignoredReason, ignoredAd = true, adOnlyState = adOnlyState)
         }
 
-        if (notifyFailures) {
-            notifyListeningHistoryFailure(ignoredReason ?: "command timed out")
-        } else {
-            Timber.w(
-                "Spotify listening history command timed out for %s context%s",
-                contextUri,
-                ignoredReason?.let { ": last ignored state was $it" }.orEmpty(),
-            )
+        if (!ignoredAd) {
+            if (notifyFailures) {
+                notifyListeningHistoryFailure(ignoredReason ?: "command timed out")
+            } else {
+                Timber.w(
+                    "Spotify listening history command timed out for %s context%s",
+                    contextUri,
+                    ignoredReason?.let { ": last ignored state was $it" }.orEmpty(),
+                )
+            }
         }
-        return null
+        return SpotifyPlaybackStateParseResult(ignoredReason = ignoredReason, ignoredAd = ignoredAd)
     }
 
     private fun fetchListeningHistoryEndpoints(): SpotifyListeningHistoryEndpoints {
@@ -2354,13 +2484,16 @@ object SpotifyCanvasClient {
                             activeConnectDeviceId = it
                             activeConnectDeviceAtMs = System.currentTimeMillis()
                         }
-                        activeConnectContextUri =
-                            cluster.obj("player_state")?.let { state ->
-                                state.string("context_uri") ?: state.obj("context")?.string("uri")
-                            }
-                        if (cacheSpotifyConnectClusterQueue(cluster)) {
-                            cluster.obj("player_state")?.obj("track")?.spotifyStateMachineTrackId()?.let { trackId ->
-                                clusterUpdateListener?.invoke(trackId)
+                        val trackObj = cluster.obj("player_state")?.obj("track")
+                        if (trackObj?.isSpotifyAdLike() != true) {
+                            activeConnectContextUri =
+                                cluster.obj("player_state")?.let { state ->
+                                    state.string("context_uri") ?: state.obj("context")?.string("uri")
+                                }
+                            if (cacheSpotifyConnectClusterQueue(cluster)) {
+                                trackObj?.spotifyStateMachineTrackId()?.let { trackId ->
+                                    clusterUpdateListener?.invoke(trackId)
+                                }
                             }
                         }
                     }
@@ -2617,7 +2750,7 @@ object SpotifyCanvasClient {
             put("client_version", SPOTIFY_HISTORY_FINAL_SDK_ID)
         }
 
-    private fun spotifyPlaybackStateFromDealerCommand(
+    internal fun spotifyPlaybackStateFromDealerCommand(
         command: JsonObject,
         expectedTrackId: String?,
     ): SpotifyPlaybackStateParseResult {
@@ -2654,7 +2787,55 @@ object SpotifyCanvasClient {
         }
     }
 
-    private fun spotifyPlaybackStateFromInternalRef(
+    private fun JsonObject.isAdStateNode(tracks: List<JsonObject>): Boolean {
+        if (obj("ad_break_context") != null || obj("playback_features")?.obj("ad_break_context") != null) return true
+        val trackIndex = int("track") ?: return false
+        return tracks.getOrNull(trackIndex)?.isSpotifyAdLike() == true
+    }
+
+    private fun buildAdStateDescriptor(
+        stateMachineId: String,
+        state: JsonObject,
+        tracks: List<JsonObject>,
+    ): SpotifyListeningHistoryAdState? {
+        val stateId = state.string("state_id") ?: return null
+        val trackObj = state.int("track")?.let { tracks.getOrNull(it) }
+        val durationMs =
+            (state.long("duration_override")
+                ?: trackObj?.obj("metadata")?.long("duration")
+                ?: trackObj?.long("duration_ms")
+                ?: 30_000L).coerceAtLeast(1_000L)
+        return SpotifyListeningHistoryAdState(stateMachineId, stateId, durationMs)
+    }
+
+    private fun buildPlaybackStateForIndex(
+        stateMachine: JsonObject,
+        stateMachineId: String,
+        states: List<JsonObject>,
+        tracks: List<JsonObject>,
+        stateIndex: Int,
+        paused: Boolean,
+    ): SpotifyListeningHistoryPlaybackState? {
+        val state = states.getOrNull(stateIndex) ?: return null
+        val stateId = state.string("state_id") ?: return null
+        val track = state.int("track")?.let { tracks.getOrNull(it) }
+        cacheWebPlayerAutoplayQueue(stateMachine, stateIndex)
+        val durationMs =
+            state.long("duration_override")
+                ?: track?.obj("metadata")?.long("duration")
+        val playbackId =
+            track?.obj("logData")?.string("playbackId")
+                ?: track?.obj("log_data")?.string("playback_id")
+        return SpotifyListeningHistoryPlaybackState(
+            stateMachineId = stateMachineId,
+            stateId = stateId,
+            paused = paused,
+            durationMs = durationMs,
+            playbackId = playbackId,
+        )
+    }
+
+    internal fun spotifyPlaybackStateFromInternalRef(
         stateMachine: JsonObject,
         internalStateRef: JsonObject,
         expectedTrackId: String? = null,
@@ -2662,11 +2843,18 @@ object SpotifyCanvasClient {
         val stateIndex =
             internalStateRef.int("state_index")
                 ?: return SpotifyPlaybackStateParseResult(ignoredReason = "missing state index")
-        val state =
+        val states =
             stateMachine
                 .array("states")
-                ?.getOrNull(stateIndex)
-                ?.obj
+                ?.mapNotNull { it.obj }
+                ?: return SpotifyPlaybackStateParseResult(ignoredReason = "missing state")
+        val tracks =
+            stateMachine
+                .array("tracks")
+                ?.mapNotNull { it.obj }
+                .orEmpty()
+        val state =
+            states.getOrNull(stateIndex)
                 ?: return SpotifyPlaybackStateParseResult(ignoredReason = "missing state")
         val stateMachineId =
             stateMachine.string("state_machine_id")
@@ -2674,52 +2862,73 @@ object SpotifyCanvasClient {
         val stateId =
             state.string("state_id")
                 ?: return SpotifyPlaybackStateParseResult(ignoredReason = "missing state id")
-        val track =
-            state
-                .int("track")
-                ?.let { trackIndex ->
-                    stateMachine
-                        .array("tracks")
-                        ?.getOrNull(trackIndex)
-                        ?.obj
-                }
-        val currentTrackId = track?.spotifyStateMachineTrackId()
-        if (expectedTrackId != null && currentTrackId != expectedTrackId) {
-            val ignoredAd = track?.isSpotifyAdLike() == true
-            val reason =
-                when {
-                    ignoredAd -> "Spotify ad playback state"
-                    currentTrackId == null -> "non-track playback state"
-                    else -> "different track playback state ($currentTrackId)"
-                }
-            return SpotifyPlaybackStateParseResult(
-                ignoredReason = reason,
-                ignoredAd = ignoredAd,
-            )
+        val paused = internalStateRef.boolean("paused")
+        val track = state.int("track")?.let { tracks.getOrNull(it) }
+        val currentIsAd = state.isAdStateNode(tracks)
+        val currentTrackId = if (currentIsAd) null else track?.spotifyStateMachineTrackId()
+        if (!currentIsAd && (expectedTrackId == null || currentTrackId == expectedTrackId)) {
+            val playbackState = buildPlaybackStateForIndex(stateMachine, stateMachineId, states, tracks, stateIndex, paused)
+                ?: return SpotifyPlaybackStateParseResult(ignoredReason = "missing state")
+            return SpotifyPlaybackStateParseResult(playbackState = playbackState)
         }
-        cacheWebPlayerAutoplayQueue(stateMachine, stateIndex)
-        val durationMs =
-            state.long("duration_override")
-                ?: track
-                    ?.obj("metadata")
-                    ?.long("duration")
-        val playbackId =
-            track
-                ?.obj("logData")
-                ?.string("playbackId")
-                ?: track
-                    ?.obj("log_data")
-                    ?.string("playback_id")
 
+        // Bypass ad states or pre-roll transitions inside state_machine via BFS over transitions, then fallback scan.
+        val visited = mutableSetOf(stateIndex)
+        val queue = ArrayDeque<Pair<Int, List<SpotifyListeningHistoryAdState>>>()
+        queue.add(stateIndex to emptyList())
+        var sawAd = currentIsAd
+        while (queue.isNotEmpty() && visited.size <= 64) {
+            val (idx, ads) = queue.removeFirst()
+            val st = states.getOrNull(idx) ?: continue
+            val isAd = st.isAdStateNode(tracks)
+            if (isAd) sawAd = true
+            val tid = if (isAd) null else st.int("track")?.let { tracks.getOrNull(it)?.spotifyStateMachineTrackId() }
+            if (!isAd && tid != null && (expectedTrackId == null || tid == expectedTrackId)) {
+                val playbackState = buildPlaybackStateForIndex(stateMachine, stateMachineId, states, tracks, idx, paused)
+                if (playbackState != null) {
+                    return SpotifyPlaybackStateParseResult(playbackState = playbackState, bypassedAds = ads)
+                }
+            }
+            val nextAds = if (isAd) ads + listOfNotNull(buildAdStateDescriptor(stateMachineId, st, tracks)) else ads
+            val transitions = st.obj("transitions")
+            if (transitions != null) {
+                for (key in listOf("advance", "skip_next", "show_next")) {
+                    val nextIdx = transitions.obj(key)?.int("state_index")
+                    if (nextIdx != null && nextIdx in states.indices && visited.add(nextIdx)) {
+                        queue.add(nextIdx to nextAds)
+                    }
+                }
+            }
+        }
+
+        for (offset in 1 until states.size) {
+            val scanIdx = (stateIndex + offset) % states.size
+            val st = states[scanIdx]
+            if (st.isAdStateNode(tracks)) continue
+            val tid = st.int("track")?.let { tracks.getOrNull(it)?.spotifyStateMachineTrackId() }
+            if (tid != null && (expectedTrackId == null || tid == expectedTrackId)) {
+                val playbackState = buildPlaybackStateForIndex(stateMachine, stateMachineId, states, tracks, scanIdx, paused)
+                if (playbackState != null) {
+                    val curAd = if (currentIsAd) buildAdStateDescriptor(stateMachineId, state, tracks) else null
+                    return SpotifyPlaybackStateParseResult(
+                        playbackState = playbackState,
+                        bypassedAds = listOfNotNull(curAd),
+                    )
+                }
+            }
+        }
+
+        val adOnlyState = if (currentIsAd) buildAdStateDescriptor(stateMachineId, state, tracks) else null
+        val reason =
+            when {
+                sawAd -> "Spotify ad playback state"
+                currentTrackId == null -> "non-track playback state"
+                else -> "different track playback state ($currentTrackId)"
+            }
         return SpotifyPlaybackStateParseResult(
-            playbackState =
-                SpotifyListeningHistoryPlaybackState(
-                    stateMachineId = stateMachineId,
-                    stateId = stateId,
-                    paused = internalStateRef.boolean("paused"),
-                    durationMs = durationMs,
-                    playbackId = playbackId,
-                ),
+            ignoredReason = reason,
+            ignoredAd = sawAd,
+            adOnlyState = adOnlyState,
         )
     }
 
@@ -2755,13 +2964,18 @@ object SpotifyCanvasClient {
                     val state = stateIndex?.takeIf { it in states.indices }?.let(states::get) ?: break
                     val nextStateIndex =
                         state
-                            .nextSpotifyVisibleQueueStateIndex()
+                            .nextSpotifyVisibleQueueStateIndex(states, trackObjects, seenStates)
                             ?.takeIf { it in states.indices && seenStates.add(it) }
                             ?: break
                     val nextState = states[nextStateIndex]
+                    if (nextState.isAdStateNode(trackObjects)) {
+                        stateIndex = nextStateIndex
+                        continue
+                    }
                     val trackIndex = nextState.int("track")?.takeIf { it in trackObjects.indices } ?: break
                     trackObjects
                         .getOrNull(trackIndex)
+                        ?.takeUnless { it.isSpotifyAdLike() }
                         ?.toCachedSpotifyAutoplayTrack()
                         ?.let(::add)
                     stateIndex = nextStateIndex
@@ -2842,10 +3056,11 @@ object SpotifyCanvasClient {
         expectedCurrentTrackId: String? = null,
     ): Boolean {
         val playerState = cluster.obj("player_state") ?: return false
+        val currentTrackObj = playerState.obj("track") ?: return false
+        if (currentTrackObj.isSpotifyAdLike()) return false
         val currentTrackId =
-            playerState
-                .obj("track")
-                ?.spotifyStateMachineTrackId()
+            currentTrackObj
+                .spotifyStateMachineTrackId()
                 ?: return false
         if (expectedCurrentTrackId != null && currentTrackId != expectedCurrentTrackId) return false
 
@@ -2853,9 +3068,11 @@ object SpotifyCanvasClient {
         if (upcoming.size > 1000) return false
         val filtered =
             upcoming.filterNot { element ->
-                val uri = element.obj?.string("uri").orEmpty()
+                val obj = element.obj ?: return@filterNot false
+                val uri = obj.string("uri").orEmpty()
                 uri.startsWith("spotify:delimiter", ignoreCase = true) ||
-                    uri.startsWith("spotify:meta:", ignoreCase = true)
+                    uri.startsWith("spotify:meta:", ignoreCase = true) ||
+                    obj.isSpotifyAdLike()
             }
         val nextTracks = filtered.mapNotNull { it.obj?.toCachedSpotifyConnectQueueTrack() }
         if (nextTracks.size != filtered.size) return false
@@ -2901,9 +3118,21 @@ object SpotifyCanvasClient {
         )
     }
 
-    private fun JsonObject.nextSpotifyVisibleQueueStateIndex(): Int? {
-        val transitions = obj("transitions") ?: return null
-        return transitions.obj("show_next")?.int("state_index")
+    private fun JsonObject.nextSpotifyVisibleQueueStateIndex(
+        states: List<JsonObject>,
+        tracks: List<JsonObject>,
+        seenStates: Set<Int>,
+    ): Int? {
+        var cursor = obj("transitions")?.obj("show_next")?.int("state_index") ?: return null
+        val skipped = mutableSetOf<Int>()
+        for (hop in 0 until 32) {
+            if (cursor !in states.indices || cursor in seenStates || !skipped.add(cursor)) return null
+            val candidate = states[cursor]
+            if (!candidate.isAdStateNode(tracks)) return cursor
+            val t = candidate.obj("transitions") ?: return null
+            cursor = (t.obj("advance") ?: t.obj("skip_next") ?: t.obj("show_next"))?.int("state_index") ?: return null
+        }
+        return null
     }
 
     private fun JsonObject.toCachedSpotifyAutoplayTrack(): CachedSpotifyAutoplayTrack? {
@@ -3058,8 +3287,20 @@ object SpotifyCanvasClient {
         ).firstOrNull()
             ?: collectSpotifyTrackIds(1).firstOrNull()
 
-    private fun JsonObject.isSpotifyAdLike(): Boolean {
+    internal fun JsonObject.isSpotifyAdLike(): Boolean {
         val metadata = obj("metadata")
+        fun flagTrue(field: String): Boolean =
+            boolean(field) ||
+                string(field)?.equals("true", ignoreCase = true) == true ||
+                metadata?.boolean(field) == true ||
+                metadata?.string(field)?.equals("true", ignoreCase = true) == true
+
+        if (flagTrue("is_ad") || flagTrue("isAd") || flagTrue("is_advertisement") ||
+            flagTrue("isAdvertisement") || flagTrue("is_ad_break") || flagTrue("isAdBreak")
+        ) {
+            return true
+        }
+
         val uriValues =
             listOfNotNull(
                 string("uri"),
@@ -3072,7 +3313,9 @@ object SpotifyCanvasClient {
                 metadata?.string("entity_uri"),
                 metadata?.string("entityUri"),
             )
-        if (uriValues.any { it.startsWith("spotify:ad:", ignoreCase = true) }) return true
+        if (uriValues.any { it.startsWith("spotify:ad:", ignoreCase = true) || it.startsWith("spotify:ads:", ignoreCase = true) }) {
+            return true
+        }
 
         val typeValues =
             listOfNotNull(
@@ -3091,18 +3334,36 @@ object SpotifyCanvasClient {
             typeValues.any {
                 it.equals("ad", ignoreCase = true) ||
                     it.equals("audio_ad", ignoreCase = true) ||
+                    it.equals("video_ad", ignoreCase = true) ||
+                    it.equals("interruption", ignoreCase = true) ||
                     it.contains("advert", ignoreCase = true)
             }
         ) {
             return true
         }
 
-        return boolean("is_ad") ||
-            boolean("isAd") ||
-            boolean("is_advertisement") ||
-            metadata?.boolean("is_ad") == true ||
-            metadata?.boolean("isAd") == true ||
-            metadata?.boolean("is_advertisement") == true
+        val adMarkers =
+            listOfNotNull(
+                string("ad_id"),
+                string("adId"),
+                string("ad_break_id"),
+                string("adBreakId"),
+                string("advertiser"),
+                string("clickthrough_url"),
+                string("clickthroughUrl"),
+                string("ad_url"),
+                string("adUrl"),
+                metadata?.string("ad_id"),
+                metadata?.string("adId"),
+                metadata?.string("ad_break_id"),
+                metadata?.string("adBreakId"),
+                metadata?.string("advertiser"),
+                metadata?.string("clickthrough_url"),
+                metadata?.string("clickthroughUrl"),
+                metadata?.string("ad_url"),
+                metadata?.string("adUrl"),
+            )
+        return adMarkers.any { it.isNotBlank() }
     }
 
     private fun SpotifyListeningHistorySession.applyListeningHistoryPlaybackState(playbackState: SpotifyListeningHistoryPlaybackState) {
